@@ -1239,7 +1239,17 @@ async function switchVirtualMode(strategyId, targetVirtual, userId) {
                         exitTime: exitTime,
                         peakPrice: leg.peakPrice || leg.max_peak_price
                     };
-                    const existingSlTrigger = leg.slTriggerPrice || leg.initialSlTriggerPrice;
+                    const isReentered = (leg.reentry_count || 0) > 0;
+                    const isSlOverride = isReentered && leg.leg.reentry_sl_enabled === true;
+                    const isSlEnabled = isSlOverride ? true : leg.leg.sl_enabled !== false;
+                    const activeSlType = isSlOverride
+                        ? (leg.leg.reentry_sl_type || "PERCENTAGE")
+                        : (leg.leg.sl_type || "PERCENTAGE");
+                    const baseSlValue = isSlOverride
+                        ? leg.leg.reentry_sl_value
+                        : (leg.leg.sl_value || leg.leg.stop_loss);
+
+                    const existingSlTrigger = isSlEnabled ? (leg.slTriggerPrice || leg.initialSlTriggerPrice) : null;
                     let liveOrderId = null;
                     let liveUniqueOrderId = null;
                     let executionEntryPrice = reEntryPrice;
@@ -1291,15 +1301,17 @@ async function switchVirtualMode(strategyId, targetVirtual, userId) {
                                 liveEntryTime = fillMeta.time || null;
                                 addStrategyLog(strategyId, `Re-entered LIVE leg ${instrument.symbol} at ₹${fillPrice}`, "INFO");
 
-                                if (config.variety === "STOPLOSS" && leg.leg.sl_type) {
+                                if (config.variety === "STOPLOSS" && isSlEnabled && (Number(baseSlValue) > 0 || Number(existingSlTrigger) > 0)) {
                                     try {
-                                        let slValueToUse = leg.leg.sl_value || leg.leg.stop_loss;
-                                        if (leg.reentry_count > 0 && leg.leg.reentry_sl_multiplier_entry_candle && leg.leg.reentry_sl_multiplier_value) {
-                                            slValueToUse = slValueToUse * parseFloat(leg.leg.reentry_sl_multiplier_value);
-                                            leg.sl_multiplier_applied = true;
-                                        } else if (!(leg.reentry_count > 0) && leg.leg.sl_multiplier_entry_candle && leg.leg.sl_multiplier_value) {
-                                            slValueToUse = slValueToUse * parseFloat(leg.leg.sl_multiplier_value);
-                                            leg.sl_multiplier_applied = true;
+                                        let slValueToUse = baseSlValue;
+                                        if (Number(slValueToUse) > 0) {
+                                            if (isReentered && leg.leg.reentry_sl_multiplier_entry_candle && leg.leg.reentry_sl_multiplier_value) {
+                                                slValueToUse = slValueToUse * parseFloat(leg.leg.reentry_sl_multiplier_value);
+                                                leg.sl_multiplier_applied = true;
+                                            } else if (!isReentered && leg.leg.sl_multiplier_entry_candle && leg.leg.sl_multiplier_value) {
+                                                slValueToUse = slValueToUse * parseFloat(leg.leg.sl_multiplier_value);
+                                                leg.sl_multiplier_applied = true;
+                                            }
                                         }
 
                                         const slOrder = await placeStopLossWithRetry({
@@ -1308,7 +1320,7 @@ async function switchVirtualMode(strategyId, targetVirtual, userId) {
                                             entryPrice: fillPrice,
                                             instrument,
                                             lots: leg.leg.lots,
-                                            slType: leg.leg.sl_type,
+                                            slType: activeSlType,
                                             slValue: slValueToUse,
                                             slLimitMargin: leg.leg.sl_limit_margin !== undefined && leg.leg.sl_limit_margin !== null && leg.leg.sl_limit_margin !== ''
                                                 ? leg.leg.sl_limit_margin
@@ -1357,8 +1369,8 @@ async function switchVirtualMode(strategyId, targetVirtual, userId) {
                         slOrderId: slOrderId,
                         slUniqueOrderId: slUniqueOrderId,
                         exitOrderId: null,
-                        slTriggerPrice: slTriggerPrice || existingSlTrigger,
-                        initialSlTriggerPrice: originalLeg.initialSlTriggerPrice || existingSlTrigger || slTriggerPrice,
+                        slTriggerPrice: isSlEnabled ? (slTriggerPrice || existingSlTrigger) : null,
+                        initialSlTriggerPrice: isSlEnabled ? (originalLeg.initialSlTriggerPrice || existingSlTrigger || slTriggerPrice) : null,
                         slLimitPrice: slLimitPrice,
                         peakPrice: Math.max(executionEntryPrice, originalLeg.peakPrice || 0),
                         max_peak_price: Math.max(executionEntryPrice, originalLeg.max_peak_price || 0),
