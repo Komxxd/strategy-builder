@@ -279,13 +279,17 @@ class BacktestEngine:
         active_tgt_type = leg.get('reentry_target_type', 'PERCENTAGE') if (is_reentry and leg.get('reentry_target_enabled')) else leg.get('target_type', 'PERCENTAGE')
         active_tgt_value = leg.get('reentry_target_value') if (is_reentry and leg.get('reentry_target_enabled')) else leg.get('target_value')
 
-        if is_tgt_enabled and active_tgt_value is not None and float(active_tgt_value) > 0:
-            tgt_val = float(active_tgt_value)
+        tgt_val = float(active_tgt_value or 0) if active_tgt_value != '' else 0.0
+        if is_tgt_enabled and tgt_val > 0:
             if is_entry_candle:
-                if is_reentry and leg.get('reentry_target_multiplier_entry_candle') and leg.get('reentry_target_multiplier_value'):
-                    tgt_val *= float(leg.get('reentry_target_multiplier_value'))
-                elif not is_reentry and leg.get('target_multiplier_entry_candle') and leg.get('target_multiplier_value'):
-                    tgt_val *= float(leg.get('target_multiplier_value'))
+                if is_reentry and leg.get('reentry_target_multiplier_entry_candle') and leg.get('reentry_target_multiplier_value') not in (None, ''):
+                    mult = float(leg.get('reentry_target_multiplier_value') or 0)
+                    if mult > 0:
+                        tgt_val *= mult
+                elif not is_reentry and leg.get('target_multiplier_entry_candle') and leg.get('target_multiplier_value') not in (None, ''):
+                    mult = float(leg.get('target_multiplier_value') or 0)
+                    if mult > 0:
+                        tgt_val *= mult
 
             if active_tgt_type == 'POINTS':
                 return self.round_to_tick(entry_price + tgt_val if leg.get('side') == 'BUY' else entry_price - tgt_val)

@@ -109,7 +109,7 @@ async function handleLegStopOut(leg, exitType, strategy, exchangeFillData = null
     // STEP 3: Create a snapshot for history
     // This allows the user to see exactly what happened in the past (Entry, Exit, and SL prices).
     let exitTime = exchangeFillData?.exchangeFillTime || getISTExchangeFormat();
-    
+
     // We still need the HH:mm format for slHitMinute (used for SL re-entry block)
     const slHitMinute = getISTTime().substring(0, 5);
 
@@ -992,7 +992,7 @@ async function switchVirtualMode(strategyId, targetVirtual, userId) {
                     virtualLegsToPush.push(virtualLeg);
                 } else {
                     const oldState = originalLeg.state;
-                    
+
                     leg.state = "COMPLETED";
                     leg.exited = true;
                     leg.exitType = "SWITCHED_TO_VIRTUAL";
@@ -1029,7 +1029,7 @@ async function switchVirtualMode(strategyId, targetVirtual, userId) {
                         // so the monitor loop re-places the order and spawns a fresh watcher.
                         needsOrderReplacement: oldState === "WAITING_FOR_FILL"
                     };
-                    
+
                     virtualLegsToPush.push(virtualLeg);
                 }
             }
@@ -1304,7 +1304,7 @@ async function switchVirtualMode(strategyId, targetVirtual, userId) {
                         // Flag orphaned WAITING_FOR_FILL legs for order re-placement by monitor loop
                         needsOrderReplacement: oldState === "WAITING_FOR_FILL"
                     };
-                    
+
                     newActiveLegsToPush.push(newRunningLeg);
                 }
             }

@@ -175,7 +175,7 @@ function updateExtremumTracker({
         isNewExtremum,
         extremum: displayExtremum,
         checkRtp: tracker.rtp ?? rtp,
-        commitAtClose: () => {}
+        commitAtClose: () => { }
     };
 }
 

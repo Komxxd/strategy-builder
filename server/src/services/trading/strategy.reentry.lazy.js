@@ -9,7 +9,7 @@ const marketService = require("../market.service");
 async function handleLazyLeg({ leg, config, strategyId, addStrategyLog }) {
     const isVirtual = config?.is_virtual === true || leg.is_virtual_leg === true;
     const isPaperTrading = config?.is_paper_trading === true || isVirtual;
-    
+
     if (config?.exit_time && isWithinSecondsOfExit(getISTTime(), config.exit_time, 5)) {
         addStrategyLog(strategyId, `Skipping Lazy re-entry: within 5s of exit time (${config.exit_time})`, "INFO");
         return;
@@ -82,8 +82,8 @@ async function handleLazyLeg({ leg, config, strategyId, addStrategyLog }) {
                 leg.entryTime = getISTExchangeFormat();
                 leg.original_traded_price = instLtp;
                 leg.state = "ACTIVE";
-                leg.peakPrice = instLtp; 
-                leg.tslReferencePrice = instLtp; 
+                leg.peakPrice = instLtp;
+                leg.tslReferencePrice = instLtp;
                 addStrategyLog(strategyId, `[LAZY LEG PAPER] ${targetInstrument.symbol} entered at ₹${instLtp}`, "INFO");
                 if (config.variety === "STOPLOSS" && leg.leg.sl_enabled !== false) {
                     const prices = computeStopLossExitPrices(leg.entryPrice, leg.leg.side, leg.leg.sl_type || "PERCENTAGE", leg.leg.stop_loss || 0, getLimitOffsetAmt(leg.entryPrice, config), 'POINTS');
@@ -96,7 +96,7 @@ async function handleLazyLeg({ leg, config, strategyId, addStrategyLog }) {
                 const offsetAmt = getLimitOffsetAmt(instLtp, config);
                 const params = resolveUniversalOrderParams({ targetPrice: instLtp, currentLtp: instLtp, side: leg.leg.side, offset: offsetAmt });
                 let orderRes = await placeOrder({ ...config, ...params, side: leg.leg.side, lots: leg.leg.lots }, targetInstrument, config.connectionId);
-                
+
                 if (!orderRes.uniqueorderid) {
                     addStrategyLog(strategyId, `[ERROR] Angel One API returned a partial response (missing Unique Order ID) for ${targetInstrument.symbol}. Retrying Lazy entry...`, "ERROR");
                     orderRes = await placeOrder({ ...config, ...params, side: leg.leg.side, lots: leg.leg.lots }, targetInstrument, config.connectionId);
@@ -106,7 +106,7 @@ async function handleLazyLeg({ leg, config, strategyId, addStrategyLog }) {
                 leg.uniqueOrderId = orderRes.uniqueorderid;
                 leg.state = "WAITING_FOR_FILL";
                 addStrategyLog(strategyId, `[LAZY LEG LIVE] ${targetInstrument.symbol} placed: ${params.ordertype} @ ${params.price}`, "INFO");
-                
+
                 if (leg.uniqueOrderId) {
                     addStrategyLog(strategyId, `[Success] Angel one API returned a full response for ${targetInstrument.symbol}.`, "INFO");
                 } else {
@@ -171,7 +171,7 @@ async function handleLazyLeg({ leg, config, strategyId, addStrategyLog }) {
                             initializeLegTargetSync(leg, config, { isEntryMinute: true });
                         }
                     } catch (e) {
-                         addStrategyLog(strategyId, `[LAZY LEG LIVE] Fill tracking failed for ${leg.instrument?.symbol}: ${e.message}`, "ERROR");
+                        addStrategyLog(strategyId, `[LAZY LEG LIVE] Fill tracking failed for ${leg.instrument?.symbol}: ${e.message}`, "ERROR");
                     }
                 }, 1000);
             }
