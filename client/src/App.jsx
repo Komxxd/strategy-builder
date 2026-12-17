@@ -263,7 +263,7 @@ function App() {
           
           {/* Worker Node Status Pill */}
           {workerStatus && (
-            <div className={`flex items-center gap-1 sm:gap-1.5 px-1.5 py-1 sm:px-3 sm:py-1.5 rounded-full text-[10px] sm:text-xs font-bold border shrink-0 whitespace-nowrap ${workerStatus === 'running' ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-slate-50 text-slate-500 border-slate-200'}`} title={`Worker Node Status: ${workerStatus}`}>
+            <div className={`flex items-center gap-1 sm:gap-1.5 px-1.5 py-1 sm:px-3 sm:py-1.5 rounded-full text-[10px] sm:text-xs font-bold border shrink-0 whitespace-nowrap ${workerStatus === 'running' ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : workerStatus.toLowerCase() === 'disconnected' ? 'bg-red-50 text-red-600 border-red-200' : 'bg-slate-50 text-slate-500 border-slate-200'}`} title={`Worker Node Status: ${workerStatus}`}>
               {workerStatus === 'running' ? (
                 <CheckCircle2 className="h-3 w-3 sm:h-3.5 sm:w-3.5 shrink-0" />
               ) : (
