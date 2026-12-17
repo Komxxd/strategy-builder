@@ -29,6 +29,7 @@ const REENTRY_WAITING_STATES = [
   "WAITING_FOR_RE_ASAP",
   "WAITING_FOR_LAZY",
   "WAITING_FOR_RESL_MNTM",
+  "WAITING_FOR_RETGT_MNTM",
   "WAITING_FOR_RE_HIGH",
   "WAITING_FOR_RE_LOW",
   "WAITING_FOR_SIMPLE_MNTM",
@@ -38,6 +39,55 @@ const REENTRY_WAITING_STATES = [
 ];
 
 // Removed interceptor, handled globally in App.jsx
+
+const DEFAULT_TARGET_REENTRY = {
+ re_asap_enabled: false,
+ re_asap_max_entries: 1,
+ recost_enabled: false,
+ recost_mode:'RECOST_PLUS_PCT',
+ recost_value: 0,
+ recost_mntm_enabled: false,
+ retgt_enabled: false,
+ retgt_mode:'RETGT_PLUS_PCT',
+ retgt_value: 0,
+ retgt_mntm_enabled: false,
+ rehigh_enabled: false,
+ rehigh_mode:'REHIGH_MINUS_PTS',
+ rehigh_value: 1,
+ rehigh_rtp_on_close: false,
+ rehigh_mntm_enabled: false,
+ rehigh_mntm_mode:'REHIGH_PLUS_PTS',
+ rehigh_mntm_value: 0,
+ relow_enabled: false,
+ relow_mode:'RELOW_PLUS_PTS',
+ relow_value: 1,
+ relow_rtp_on_close: false,
+ relow_mntm_enabled: false,
+ relow_mntm_mode:'RELOW_PLUS_PTS',
+ relow_mntm_value: 0,
+ max_reentry: 1,
+ no_reentry_on_target_candle: false,
+ reentry_sl_enabled: false,
+ reentry_sl_type:'PERCENTAGE',
+ reentry_sl_value: 10,
+ reentry_sl_multiplier_entry_candle: false,
+ reentry_sl_multiplier_value: 2,
+ reentry_tsl_enabled: false,
+ reentry_tsl_type:'PERCENTAGE',
+ reentry_tsl_move: 0,
+ reentry_tsl_trail: 0,
+ reentry_tsl_on_close: false,
+ reentry_tsl_on_close_low: false,
+ reentry_tsl_on_close_high: false,
+ reentry_target_enabled: false,
+ reentry_target_type:'PERCENTAGE',
+ reentry_target_value: 10,
+ reentry_target_multiplier_entry_candle: false,
+ reentry_target_multiplier_value: 2,
+ lazy_leg_enabled: false,
+ lazy_leg: null,
+ reentry_conditions: []
+};
 
 const DEFAULT_LEG = {
  expiry_type:'weekly',
@@ -51,6 +101,12 @@ const DEFAULT_LEG = {
  sl_enabled: true,
  stop_loss: 10,
  is_sl_price_on_candle_open: false,
+ target_enabled: false,
+ target_type:'PERCENTAGE',
+ target_value: 10,
+ target_multiplier_entry_candle: false,
+ target_multiplier_value: 2,
+ is_target_price_on_candle_open: false,
  simple_mntm_enabled: false,
  simple_mntm_type:'NORMAL',
  simple_mntm_mode:'SIMPLE_PLUS_PCT',
@@ -83,6 +139,11 @@ const DEFAULT_LEG = {
  reentry_sl_enabled: false,
  reentry_sl_type:'PERCENTAGE',
  reentry_sl_value: 10,
+ reentry_target_enabled: false,
+ reentry_target_type:'PERCENTAGE',
+ reentry_target_value: 10,
+ reentry_target_multiplier_entry_candle: false,
+ reentry_target_multiplier_value: 2,
  re_asap_enabled: false,
  re_asap_max_entries: 1,
  lazy_leg_enabled: false,
@@ -97,15 +158,23 @@ const DEFAULT_LEG = {
  reentry_tsl_on_close: false,
  reentry_tsl_on_close_low: false,
  reentry_tsl_on_close_high: false,
- reentry_conditions: []
+ reentry_conditions: [],
+ target_reentry: { ...DEFAULT_TARGET_REENTRY }
 };
+
+const createDefaultLeg = () => ({
+ ...DEFAULT_LEG,
+ target_reentry: { ...DEFAULT_TARGET_REENTRY }
+});
 
 
 const getLegSummary = (leg) => {
  if (!leg) return'Not configured';
  const criteriaPrefix = leg.strike_criteria ==='SYNTHETIC_FUTURE' ?'SF ' :'';
  const strike = leg.strike_criteria ==='CLOSEST_PREMIUM' ?`₹${leg.premium || 0}` :`${criteriaPrefix}${leg.strike ||'ATM'}`;
- let summary =`${leg.side ||'BUY'} ${leg.option_type ||'CE'} ${strike} (SL ${leg.stop_loss || 0}${leg.sl_type ==='POINTS' ?'pts' :'%'})`;
+ const slPart = leg.sl_enabled !== false ? `SL ${leg.stop_loss || 0}${leg.sl_type ==='POINTS' ?'pts' :'%'}` : 'No SL';
+ const tgtPart = leg.target_enabled ? ` | Tgt ${leg.target_value || 0}${leg.target_type ==='POINTS' ?'pts' :'%'}` : '';
+ let summary =`${leg.side ||'BUY'} ${leg.option_type ||'CE'} ${strike} (${slPart}${tgtPart})`;
  if (leg.tsl_enabled) {
  summary +=` [TSL ${leg.tsl_move || 0}${leg.tsl_type ==='POINTS' ?'pts' :'%'} | Trl: ${leg.tsl_trail || 0}]`;
  }
@@ -283,6 +352,8 @@ const createDefaultReentryCondition = (type = 'RE_COST', operator = 'OR') => ({
   recost_value: 2,
   resl_mode: 'RESL_PLUS_PCT',
   resl_value: 0,
+  retgt_mode: 'RETGT_PLUS_PCT',
+  retgt_value: 0,
   rehigh_mode: 'REHIGH_MINUS_PTS',
   rehigh_value: 1,
   rehigh_rtp_on_close: false,
@@ -290,7 +361,7 @@ const createDefaultReentryCondition = (type = 'RE_COST', operator = 'OR') => ({
   relow_value: 1,
   relow_rtp_on_close: false,
   mntm_enabled: false,
-  mntm_mode: type === 'RE_HIGH' ? 'REHIGH_PLUS_PTS' : type === 'RE_LOW' ? 'RELOW_PLUS_PTS' : type === 'RE_SL' ? 'RESL_PLUS_PCT' : 'RECOST_PLUS_PCT',
+  mntm_mode: type === 'RE_HIGH' ? 'REHIGH_PLUS_PTS' : type === 'RE_LOW' ? 'RELOW_PLUS_PTS' : type === 'RE_SL' ? 'RESL_PLUS_PCT' : type === 'RE_TARGET' ? 'RETGT_PLUS_PCT' : 'RECOST_PLUS_PCT',
   mntm_value: 2,
   reentry_sl_enabled: false,
   reentry_sl_type: 'PERCENTAGE',
@@ -303,96 +374,124 @@ const createDefaultReentryCondition = (type = 'RE_COST', operator = 'OR') => ({
   reentry_tsl_trail: 0,
   reentry_tsl_on_close: false,
   reentry_tsl_on_close_low: false,
-  reentry_tsl_on_close_high: false
+  reentry_tsl_on_close_high: false,
+  reentry_target_enabled: false,
+  reentry_target_type: 'PERCENTAGE',
+  reentry_target_value: 10,
+  reentry_target_multiplier_entry_candle: false,
+  reentry_target_multiplier_value: 2
 });
 
-const getReentryConditions = (leg) => {
-  let type = 'RE_COST';
-  if (leg?.resl_enabled) type = 'RE_SL';
-  else if (leg?.rehigh_enabled) type = 'RE_HIGH';
-  else if (leg?.relow_enabled) type = 'RE_LOW';
+const getReentryConditions = (leg, triggerType = 'SL') => {
+  const isTargetTrigger = triggerType === 'TARGET';
+  const cfg = isTargetTrigger ? (leg?.target_reentry || DEFAULT_TARGET_REENTRY) : leg;
 
-  if (Array.isArray(leg?.reentry_conditions) && leg.reentry_conditions.length > 0) {
-    if (leg.reentry_conditions[0].type !== type) {
-      return leg.reentry_conditions.map((c, i) => i === 0 ? { ...c, type } : c);
+  let type = 'RE_COST';
+  if (!isTargetTrigger && cfg?.resl_enabled) type = 'RE_SL';
+  else if (isTargetTrigger && cfg?.retgt_enabled) type = 'RE_TARGET';
+  else if (cfg?.rehigh_enabled) type = 'RE_HIGH';
+  else if (cfg?.relow_enabled) type = 'RE_LOW';
+
+  if (Array.isArray(cfg?.reentry_conditions) && cfg.reentry_conditions.length > 0) {
+    if (cfg.reentry_conditions[0].type !== type) {
+      return cfg.reentry_conditions.map((c, i) => i === 0 ? { ...c, type } : c);
     }
-    return leg.reentry_conditions;
+    return cfg.reentry_conditions;
   }
 
   return [{
     id: 'cond_default',
     operator: 'OR',
     type,
-    recost_mode: leg?.recost_mode || 'RECOST_PLUS_PCT',
-    recost_value: leg?.recost_value !== undefined ? leg.recost_value : 2,
-    resl_mode: leg?.resl_mode || 'RESL_PLUS_PCT',
-    resl_value: leg?.resl_value !== undefined ? leg.resl_value : 0,
-    rehigh_mode: leg?.rehigh_mode || 'REHIGH_MINUS_PTS',
-    rehigh_value: leg?.rehigh_value !== undefined ? leg.rehigh_value : 1,
-    rehigh_rtp_on_close: leg?.rehigh_rtp_on_close || false,
-    relow_mode: leg?.relow_mode || 'RELOW_PLUS_PTS',
-    relow_value: leg?.relow_value !== undefined ? leg.relow_value : 1,
-    relow_rtp_on_close: leg?.relow_rtp_on_close || false,
-    mntm_enabled: leg?.recost_mntm_enabled || leg?.resl_mntm_enabled || leg?.rehigh_mntm_enabled || leg?.relow_mntm_enabled || false,
-    mntm_mode: leg?.recost_mntm_mode || leg?.resl_mntm_mode || leg?.rehigh_mntm_mode || leg?.relow_mntm_mode || (type === 'RE_HIGH' ? 'REHIGH_PLUS_PTS' : type === 'RE_LOW' ? 'RELOW_PLUS_PTS' : 'RECOST_PLUS_PCT'),
-    mntm_value: leg?.recost_mntm_value !== undefined ? leg.recost_mntm_value : (leg?.resl_mntm_value !== undefined ? leg.resl_mntm_value : (leg?.rehigh_mntm_value !== undefined ? leg.rehigh_mntm_value : (leg?.relow_mntm_value !== undefined ? leg.relow_mntm_value : 2))),
-    reentry_sl_enabled: leg?.reentry_sl_enabled || false,
-    reentry_sl_type: leg?.reentry_sl_type || 'PERCENTAGE',
-    reentry_sl_value: leg?.reentry_sl_value !== undefined ? leg.reentry_sl_value : 10,
-    reentry_sl_multiplier_entry_candle: leg?.reentry_sl_multiplier_entry_candle || false,
-    reentry_sl_multiplier_value: leg?.reentry_sl_multiplier_value || 2,
-    reentry_tsl_enabled: leg?.reentry_tsl_enabled || false,
-    reentry_tsl_type: leg?.reentry_tsl_type || 'PERCENTAGE',
-    reentry_tsl_move: leg?.reentry_tsl_move !== undefined ? leg.reentry_tsl_move : (leg?.tsl_move || 0),
-    reentry_tsl_trail: leg?.reentry_tsl_trail !== undefined ? leg.reentry_tsl_trail : (leg?.tsl_trail || 0),
-    reentry_tsl_on_close: leg?.reentry_tsl_on_close || false,
-    reentry_tsl_on_close_low: leg?.reentry_tsl_on_close_low || false,
-    reentry_tsl_on_close_high: leg?.reentry_tsl_on_close_high || false
+    recost_mode: cfg?.recost_mode || 'RECOST_PLUS_PCT',
+    recost_value: cfg?.recost_value !== undefined ? cfg.recost_value : 2,
+    resl_mode: cfg?.resl_mode || 'RESL_PLUS_PCT',
+    resl_value: cfg?.resl_value !== undefined ? cfg.resl_value : 0,
+    retgt_mode: cfg?.retgt_mode || 'RETGT_PLUS_PCT',
+    retgt_value: cfg?.retgt_value !== undefined ? cfg.retgt_value : 0,
+    rehigh_mode: cfg?.rehigh_mode || 'REHIGH_MINUS_PTS',
+    rehigh_value: cfg?.rehigh_value !== undefined ? cfg.rehigh_value : 1,
+    rehigh_rtp_on_close: cfg?.rehigh_rtp_on_close || false,
+    relow_mode: cfg?.relow_mode || 'RELOW_PLUS_PTS',
+    relow_value: cfg?.relow_value !== undefined ? cfg.relow_value : 1,
+    relow_rtp_on_close: cfg?.relow_rtp_on_close || false,
+    mntm_enabled: cfg?.recost_mntm_enabled || cfg?.resl_mntm_enabled || cfg?.retgt_mntm_enabled || cfg?.rehigh_mntm_enabled || cfg?.relow_mntm_enabled || false,
+    mntm_mode: cfg?.recost_mntm_mode || cfg?.resl_mntm_mode || cfg?.retgt_mntm_mode || cfg?.rehigh_mntm_mode || cfg?.relow_mntm_mode || (type === 'RE_HIGH' ? 'REHIGH_PLUS_PTS' : type === 'RE_LOW' ? 'RELOW_PLUS_PTS' : type === 'RE_TARGET' ? 'RETGT_PLUS_PCT' : 'RECOST_PLUS_PCT'),
+    mntm_value: cfg?.recost_mntm_value !== undefined ? cfg.recost_mntm_value : (cfg?.resl_mntm_value !== undefined ? cfg.resl_mntm_value : (cfg?.retgt_mntm_value !== undefined ? cfg.retgt_mntm_value : (cfg?.rehigh_mntm_value !== undefined ? cfg.rehigh_mntm_value : (cfg?.relow_mntm_value !== undefined ? cfg.relow_mntm_value : 2)))),
+    reentry_sl_enabled: cfg?.reentry_sl_enabled || false,
+    reentry_sl_type: cfg?.reentry_sl_type || 'PERCENTAGE',
+    reentry_sl_value: cfg?.reentry_sl_value !== undefined ? cfg.reentry_sl_value : 10,
+    reentry_sl_multiplier_entry_candle: cfg?.reentry_sl_multiplier_entry_candle || false,
+    reentry_sl_multiplier_value: cfg?.reentry_sl_multiplier_value || 2,
+    reentry_tsl_enabled: cfg?.reentry_tsl_enabled || false,
+    reentry_tsl_type: cfg?.reentry_tsl_type || 'PERCENTAGE',
+    reentry_tsl_move: cfg?.reentry_tsl_move !== undefined ? cfg.reentry_tsl_move : (leg?.tsl_move || 0),
+    reentry_tsl_trail: cfg?.reentry_tsl_trail !== undefined ? cfg.reentry_tsl_trail : (leg?.tsl_trail || 0),
+    reentry_tsl_on_close: cfg?.reentry_tsl_on_close || false,
+    reentry_tsl_on_close_low: cfg?.reentry_tsl_on_close_low || false,
+    reentry_tsl_on_close_high: cfg?.reentry_tsl_on_close_high || false,
+    reentry_target_enabled: cfg?.reentry_target_enabled || false,
+    reentry_target_type: cfg?.reentry_target_type || 'PERCENTAGE',
+    reentry_target_value: cfg?.reentry_target_value !== undefined ? cfg.reentry_target_value : (leg?.target_value ?? 10),
+    reentry_target_multiplier_entry_candle: cfg?.reentry_target_multiplier_entry_candle || false,
+    reentry_target_multiplier_value: cfg?.reentry_target_multiplier_value || 2
   }];
 };
 
-const syncReentryConditions = (leg, newConditions, currentMode) => {
+const syncReentryConditions = (leg, newConditions, currentMode, triggerType = 'SL') => {
+  const isTargetTrigger = triggerType === 'TARGET';
+  const cfg = isTargetTrigger ? (leg?.target_reentry || DEFAULT_TARGET_REENTRY) : leg;
   const primary = newConditions[0] || {};
   const activeType = currentMode || primary.type || 'RE_COST';
   const isCost = activeType === 'RE_COST';
-  const isSl = activeType === 'RE_SL';
+  const isSl = !isTargetTrigger && activeType === 'RE_SL';
+  const isTarget = isTargetTrigger && activeType === 'RE_TARGET';
   const isHigh = activeType === 'RE_HIGH';
   const isLow = activeType === 'RE_LOW';
 
-  return {
-    ...leg,
+  const nextCfg = {
+    ...cfg,
     reentry_conditions: newConditions,
     recost_enabled: isCost,
-    recost_mode: primary.recost_mode || leg.recost_mode || 'RECOST_PLUS_PCT',
-    recost_value: primary.recost_value !== undefined ? primary.recost_value : leg.recost_value,
+    recost_mode: primary.recost_mode || cfg.recost_mode || 'RECOST_PLUS_PCT',
+    recost_value: primary.recost_value !== undefined ? primary.recost_value : cfg.recost_value,
     recost_mntm_enabled: isCost ? !!primary.mntm_enabled : false,
-    recost_mntm_mode: primary.mntm_mode || leg.recost_mntm_mode,
-    recost_mntm_value: primary.mntm_value !== undefined ? primary.mntm_value : leg.recost_mntm_value,
+    recost_mntm_mode: primary.mntm_mode || cfg.recost_mntm_mode,
+    recost_mntm_value: primary.mntm_value !== undefined ? primary.mntm_value : cfg.recost_mntm_value,
 
-    resl_enabled: isSl,
-    resl_mode: primary.resl_mode || leg.resl_mode || 'RESL_PLUS_PCT',
-    resl_value: primary.resl_value !== undefined ? primary.resl_value : leg.resl_value,
-    resl_mntm_enabled: isSl ? !!primary.mntm_enabled : false,
-    resl_mntm_mode: primary.mntm_mode || leg.resl_mntm_mode,
-    resl_mntm_value: primary.mntm_value !== undefined ? primary.mntm_value : leg.resl_mntm_value,
+    ...(isTargetTrigger ? {
+      retgt_enabled: isTarget,
+      retgt_mode: primary.retgt_mode || cfg.retgt_mode || 'RETGT_PLUS_PCT',
+      retgt_value: primary.retgt_value !== undefined ? primary.retgt_value : cfg.retgt_value,
+      retgt_mntm_enabled: isTarget ? !!primary.mntm_enabled : false,
+      retgt_mntm_mode: primary.mntm_mode || cfg.retgt_mntm_mode,
+      retgt_mntm_value: primary.mntm_value !== undefined ? primary.mntm_value : cfg.retgt_mntm_value
+    } : {
+      resl_enabled: isSl,
+      resl_mode: primary.resl_mode || cfg.resl_mode || 'RESL_PLUS_PCT',
+      resl_value: primary.resl_value !== undefined ? primary.resl_value : cfg.resl_value,
+      resl_mntm_enabled: isSl ? !!primary.mntm_enabled : false,
+      resl_mntm_mode: primary.mntm_mode || cfg.resl_mntm_mode,
+      resl_mntm_value: primary.mntm_value !== undefined ? primary.mntm_value : cfg.resl_mntm_value
+    }),
 
     rehigh_enabled: isHigh,
-    rehigh_mode: primary.rehigh_mode || leg.rehigh_mode || 'REHIGH_MINUS_PTS',
-    rehigh_value: primary.rehigh_value !== undefined ? primary.rehigh_value : leg.rehigh_value,
+    rehigh_mode: primary.rehigh_mode || cfg.rehigh_mode || 'REHIGH_MINUS_PTS',
+    rehigh_value: primary.rehigh_value !== undefined ? primary.rehigh_value : cfg.rehigh_value,
     rehigh_rtp_on_close: !!primary.rehigh_rtp_on_close,
     rehigh_mntm_enabled: isHigh ? !!primary.mntm_enabled : false,
-    rehigh_mntm_mode: primary.mntm_mode || leg.rehigh_mntm_mode,
-    rehigh_mntm_value: primary.mntm_value !== undefined ? primary.mntm_value : leg.rehigh_mntm_value,
+    rehigh_mntm_mode: primary.mntm_mode || cfg.rehigh_mntm_mode,
+    rehigh_mntm_value: primary.mntm_value !== undefined ? primary.mntm_value : cfg.rehigh_mntm_value,
 
     relow_enabled: isLow,
-    relow_mode: primary.relow_mode || leg.relow_mode || 'RELOW_PLUS_PTS',
-    relow_value: primary.relow_value !== undefined ? primary.relow_value : leg.relow_value,
+    relow_mode: primary.relow_mode || cfg.relow_mode || 'RELOW_PLUS_PTS',
+    relow_value: primary.relow_value !== undefined ? primary.relow_value : cfg.relow_value,
     relow_rtp_on_close: !!primary.relow_rtp_on_close,
     relow_mntm_enabled: isLow ? !!primary.mntm_enabled : false,
-    relow_mntm_mode: primary.mntm_mode || leg.relow_mntm_mode,
-    relow_mntm_value: primary.mntm_value !== undefined ? primary.mntm_value : leg.relow_mntm_value,
+    relow_mntm_mode: primary.mntm_mode || cfg.relow_mntm_mode,
+    relow_mntm_value: primary.mntm_value !== undefined ? primary.mntm_value : cfg.relow_mntm_value,
 
-    max_reentry: leg.max_reentry !== undefined ? leg.max_reentry : (primary.max_reentry || 1),
+    max_reentry: cfg.max_reentry !== undefined ? cfg.max_reentry : (primary.max_reentry || 1),
     reentry_sl_enabled: !!primary.reentry_sl_enabled,
     reentry_sl_type: primary.reentry_sl_type || 'PERCENTAGE',
     reentry_sl_value: primary.reentry_sl_value !== undefined ? primary.reentry_sl_value : 10,
@@ -404,8 +503,15 @@ const syncReentryConditions = (leg, newConditions, currentMode) => {
     reentry_tsl_trail: primary.reentry_tsl_trail !== undefined ? primary.reentry_tsl_trail : (primary.tsl_trail || 0),
     reentry_tsl_on_close: !!primary.reentry_tsl_on_close,
     reentry_tsl_on_close_low: !!primary.reentry_tsl_on_close_low,
-    reentry_tsl_on_close_high: !!primary.reentry_tsl_on_close_high
+    reentry_tsl_on_close_high: !!primary.reentry_tsl_on_close_high,
+    reentry_target_enabled: !!primary.reentry_target_enabled,
+    reentry_target_type: primary.reentry_target_type || 'PERCENTAGE',
+    reentry_target_value: primary.reentry_target_value !== undefined ? primary.reentry_target_value : 10,
+    reentry_target_multiplier_entry_candle: !!primary.reentry_target_multiplier_entry_candle,
+    reentry_target_multiplier_value: primary.reentry_target_multiplier_value || 2
   };
+
+  return isTargetTrigger ? { ...leg, target_reentry: nextCfg } : nextCfg;
 };
 
 const getLegReentryConditionsState = (l, strategyConfig) => {
@@ -445,11 +551,16 @@ const getLegReentryConditionsState = (l, strategyConfig) => {
     });
   }
 
-  const raw = (Array.isArray(l?.leg?.reentry_conditions) && l.leg.reentry_conditions.length > 0)
-    ? l.leg.reentry_conditions
+  const isTargetTrigger = l?.reentryTrigger === 'TARGET';
+  const activeReCfg = isTargetTrigger
+    ? (l?.leg?.target_reentry || strategyConfig?.legs?.[l?.legIndex]?.target_reentry || l?.leg)
+    : (l?.leg || strategyConfig?.legs?.[l?.legIndex]);
+
+  const raw = (Array.isArray(activeReCfg?.reentry_conditions) && activeReCfg.reentry_conditions.length > 0)
+    ? activeReCfg.reentry_conditions
     : (Array.isArray(l?.reentry_conditions) && l.reentry_conditions.length > 0)
       ? l.reentry_conditions
-      : (Array.isArray(strategyConfig?.legs?.[l?.legIndex]?.reentry_conditions) && strategyConfig.legs[l.legIndex].reentry_conditions.length > 0)
+      : (Array.isArray(strategyConfig?.legs?.[l?.legIndex]?.reentry_conditions) && strategyConfig.legs[l.legIndex].reentry_conditions.length > 0 && !isTargetTrigger)
         ? strategyConfig.legs[l.legIndex].reentry_conditions
         : null;
 
@@ -457,9 +568,10 @@ const getLegReentryConditionsState = (l, strategyConfig) => {
 
   const otp = Number(l?.base_otp || l?.original_traded_price || l?.entryPrice || l?.initialLtp || l?.currentLtp || 0);
   const slPrice = Number(l?.base_sl_price || l?.slTriggerPrice || l?.initialSlTriggerPrice || otp);
+  const tgtPrice = Number(l?.base_target_price || l?.targetTriggerPrice || l?.initialTargetTriggerPrice || l?.exitSnapshot?.exitLtp || otp);
   const currentLtp = Number(l?.currentLtp || otp);
-  const peakPrice = Number((l?.leg?.rehigh_rtp_on_close && l?.committed_peak_price != null ? l.committed_peak_price : l?.max_peak_price) || l?.peakPrice || currentLtp);
-  const lowPrice = Number((l?.leg?.relow_rtp_on_close && l?.committed_low_price != null ? l.committed_low_price : l?.max_low_price) || l?.lowPrice || currentLtp);
+  const peakPrice = Number((activeReCfg?.rehigh_rtp_on_close && l?.committed_peak_price != null ? l.committed_peak_price : l?.max_peak_price) || l?.peakPrice || currentLtp);
+  const lowPrice = Number((activeReCfg?.relow_rtp_on_close && l?.committed_low_price != null ? l.committed_low_price : l?.max_low_price) || l?.lowPrice || currentLtp);
 
   return raw.slice(0, 5).map((cond, idx) => {
     const type = cond.type || 'RE_COST';
@@ -483,6 +595,15 @@ const getLegReentryConditionsState = (l, strategyConfig) => {
       else if (mode === 'RESL_PLUS_PTS') calcRtp = slPrice + val;
       else if (mode === 'RESL_MINUS_PCT') calcRtp = slPrice - (slPrice * val / 100);
       else if (mode === 'RESL_MINUS_PTS') calcRtp = slPrice - val;
+      rtp = Math.round(calcRtp * 20) / 20;
+    } else if (type === 'RE_TARGET') {
+      const mode = cond.retgt_mode || 'RETGT_PLUS_PCT';
+      const val = parseFloat(cond.retgt_value || 0);
+      let calcRtp = tgtPrice;
+      if (mode === 'RETGT_PLUS_PCT') calcRtp = tgtPrice + (tgtPrice * val / 100);
+      else if (mode === 'RETGT_PLUS_PTS') calcRtp = tgtPrice + val;
+      else if (mode === 'RETGT_MINUS_PCT') calcRtp = tgtPrice - (tgtPrice * val / 100);
+      else if (mode === 'RETGT_MINUS_PTS') calcRtp = tgtPrice - val;
       rtp = Math.round(calcRtp * 20) / 20;
     } else if (type === 'RE_HIGH') {
       const peak = cond.max_peak_price || peakPrice;
@@ -565,8 +686,10 @@ const ReentryConditionBlock = ({
   idPrefix,
   legSide,
   defaultStopLoss,
+  defaultTargetValue,
   defaultTslMove,
   defaultTslTrail,
+  reentryTrigger = 'SL',
   isReadOnly,
   onChange,
   onRemove,
@@ -574,6 +697,7 @@ const ReentryConditionBlock = ({
 }) => {
   const isCost = cond.type === 'RE_COST';
   const isSl = cond.type === 'RE_SL';
+  const isTarget = cond.type === 'RE_TARGET';
   const isHigh = cond.type === 'RE_HIGH';
   const isLow = cond.type === 'RE_LOW';
 
@@ -581,9 +705,11 @@ const ReentryConditionBlock = ({
     ? (cond.recost_mode || 'RECOST_PLUS_PCT')
     : isSl
       ? (cond.resl_mode || 'RESL_PLUS_PCT')
-      : isHigh
-        ? (cond.rehigh_mode || 'REHIGH_MINUS_PTS')
-        : (cond.relow_mode || 'RELOW_PLUS_PTS');
+      : isTarget
+        ? (cond.retgt_mode || 'RETGT_PLUS_PCT')
+        : isHigh
+          ? (cond.rehigh_mode || 'REHIGH_MINUS_PTS')
+          : (cond.relow_mode || 'RELOW_PLUS_PTS');
 
   const isPct = (currentMode || '').includes('PCT');
 
@@ -591,9 +717,11 @@ const ReentryConditionBlock = ({
     ? cond.recost_value
     : isSl
       ? cond.resl_value
-      : isHigh
-        ? cond.rehigh_value
-        : cond.relow_value;
+      : isTarget
+        ? cond.retgt_value
+        : isHigh
+          ? cond.rehigh_value
+          : cond.relow_value;
 
   const handleTypeChange = (newType) => {
     let defaultMode = 'RECOST_PLUS_PCT';
@@ -601,6 +729,9 @@ const ReentryConditionBlock = ({
     if (newType === 'RE_SL') {
       defaultMode = 'RESL_PLUS_PCT';
       defaultMntmMode = 'RESL_PLUS_PCT';
+    } else if (newType === 'RE_TARGET') {
+      defaultMode = 'RETGT_PLUS_PCT';
+      defaultMntmMode = 'RETGT_PLUS_PCT';
     } else if (newType === 'RE_HIGH') {
       defaultMode = 'REHIGH_MINUS_PTS';
       defaultMntmMode = 'REHIGH_PLUS_PTS';
@@ -614,6 +745,7 @@ const ReentryConditionBlock = ({
       mntm_mode: defaultMntmMode,
       ...(newType === 'RE_COST' ? { recost_mode: defaultMode } : {}),
       ...(newType === 'RE_SL' ? { resl_mode: defaultMode } : {}),
+      ...(newType === 'RE_TARGET' ? { retgt_mode: defaultMode } : {}),
       ...(newType === 'RE_HIGH' ? { rehigh_mode: defaultMode } : {}),
       ...(newType === 'RE_LOW' ? { relow_mode: defaultMode } : {})
     });
@@ -622,6 +754,7 @@ const ReentryConditionBlock = ({
   const handleModeChange = (mode) => {
     if (isCost) onChange({ ...cond, recost_mode: mode });
     else if (isSl) onChange({ ...cond, resl_mode: mode });
+    else if (isTarget) onChange({ ...cond, retgt_mode: mode });
     else if (isHigh) onChange({ ...cond, rehigh_mode: mode });
     else if (isLow) onChange({ ...cond, relow_mode: mode });
   };
@@ -629,6 +762,7 @@ const ReentryConditionBlock = ({
   const handleValueChange = (val) => {
     if (isCost) onChange({ ...cond, recost_value: val });
     else if (isSl) onChange({ ...cond, resl_value: val });
+    else if (isTarget) onChange({ ...cond, retgt_value: val });
     else if (isHigh) onChange({ ...cond, rehigh_value: val });
     else if (isLow) onChange({ ...cond, relow_value: val });
   };
@@ -686,7 +820,11 @@ const ReentryConditionBlock = ({
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="RE_COST">RE COST</SelectItem>
-                  <SelectItem value="RE_SL">RE SL</SelectItem>
+                  {reentryTrigger === 'TARGET' || isTarget ? (
+                    <SelectItem value="RE_TARGET">RE TARGET</SelectItem>
+                  ) : (
+                    <SelectItem value="RE_SL">RE SL</SelectItem>
+                  )}
                   <SelectItem value="RE_HIGH">RE HIGH</SelectItem>
                   <SelectItem value="RE_LOW">RE LOW</SelectItem>
                 </SelectContent>
@@ -710,7 +848,7 @@ const ReentryConditionBlock = ({
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
           <div className="space-y-1">
             <Label className="text-[9px] font-medium uppercase tracking-wider text-muted-foreground block mb-1">
-              {isCost ? 'Re-Cost Mode' : isSl ? 'RE SL Mode' : isHigh ? 'RE HIGH Mode' : 'RE LOW Mode'}
+              {isCost ? 'Re-Cost Mode' : isSl ? 'RE SL Mode' : isTarget ? 'RE Target Mode' : isHigh ? 'RE HIGH Mode' : 'RE LOW Mode'}
             </Label>
             <Select
               disabled={isReadOnly}
@@ -735,6 +873,14 @@ const ReentryConditionBlock = ({
                     <SelectItem value="RESL_PLUS_PTS">RE-SL + Pts</SelectItem>
                     <SelectItem value="RESL_MINUS_PCT">RE-SL - %</SelectItem>
                     <SelectItem value="RESL_MINUS_PTS">RE-SL - Pts</SelectItem>
+                  </>
+                )}
+                {isTarget && (
+                  <>
+                    <SelectItem value="RETGT_PLUS_PCT">RE-TARGET + %</SelectItem>
+                    <SelectItem value="RETGT_PLUS_PTS">RE-TARGET + Pts</SelectItem>
+                    <SelectItem value="RETGT_MINUS_PCT">RE-TARGET - %</SelectItem>
+                    <SelectItem value="RETGT_MINUS_PTS">RE-TARGET - Pts</SelectItem>
                   </>
                 )}
                 {isHigh && (
@@ -1046,48 +1192,459 @@ const ReentryConditionBlock = ({
               )}
             </>
           )}
+
+          <div className="flex items-center justify-between w-full lg:max-w-[280px] pt-1">
+            <Label className="text-[10px] font-medium text-gray-700">
+              Override Target on Re-Entry
+            </Label>
+            <Switch
+              disabled={isReadOnly}
+              checked={cond.reentry_target_enabled || false}
+              onCheckedChange={(val) => onChange({ ...cond, reentry_target_enabled: val })}
+            />
+          </div>
+
+          {cond.reentry_target_enabled && (
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pl-5 animate-in slide-in-from-top-2 border-l-2 border-emerald-500/30">
+              <div className="space-y-1">
+                <Label className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground block mb-1">
+                  Target Type
+                </Label>
+                <Select
+                  disabled={isReadOnly}
+                  value={cond.reentry_target_type || 'PERCENTAGE'}
+                  onValueChange={(v) => onChange({ ...cond, reentry_target_type: v })}
+                >
+                  <SelectTrigger className="h-9 rounded-lg text-[10px] bg-background">
+                    <SelectValue placeholder="Target Type" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="PERCENTAGE">Percentage (%)</SelectItem>
+                    <SelectItem value="POINTS">Points (Pts)</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-1">
+                <Label className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground flex items-center gap-1.5 mb-1">
+                  Value {cond.reentry_target_type === 'POINTS' ? '(Pts)' : '(%)'}
+                </Label>
+                <Input
+                  disabled={isReadOnly}
+                  className="h-9 rounded-lg text-[10px] bg-background"
+                  type="number"
+                  value={cond.reentry_target_value === 0 ? '' : (cond.reentry_target_value !== undefined ? cond.reentry_target_value : '')}
+                  placeholder={defaultTargetValue || "10"}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    onChange({ ...cond, reentry_target_value: val === '' ? 0 : parseFloat(val) });
+                  }}
+                />
+              </div>
+              <div className="space-y-1">
+                <Label className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground block mb-1">
+                  Target Multiplier on Entry Candle
+                </Label>
+                <div className="flex items-center gap-2">
+                  <Switch
+                    disabled={isReadOnly}
+                    checked={cond.reentry_target_multiplier_entry_candle || false}
+                    onCheckedChange={(val) => onChange({ ...cond, reentry_target_multiplier_entry_candle: val })}
+                  />
+                  {cond.reentry_target_multiplier_entry_candle && (
+                    <Input
+                      disabled={isReadOnly}
+                      className="h-9 rounded-lg text-[10px] flex-1 bg-background"
+                      type="number"
+                      step="0.1"
+                      placeholder="x2"
+                      value={cond.reentry_target_multiplier_value || ""}
+                      onChange={(e) => onChange({ ...cond, reentry_target_multiplier_value: parseFloat(e.target.value) })}
+                    />
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       </div>
     </div>
   );
 };
 
+const ReentrySection = ({
+  title,
+  triggerType = 'SL',
+  leg,
+  onLegChange,
+  legIndex,
+  level,
+  idPrefix,
+  isReadOnly
+}) => {
+  const isTargetTrigger = triggerType === 'TARGET';
+  const [isLazyModalOpen, setIsLazyModalOpen] = useState(false);
+  const reCfg = isTargetTrigger ? (leg.target_reentry || DEFAULT_TARGET_REENTRY) : leg;
+  const conditions = getReentryConditions(leg, triggerType);
+  const specificKey = isTargetTrigger ? 'retgt_enabled' : 'resl_enabled';
+  const specificType = isTargetTrigger ? 'RE_TARGET' : 'RE_SL';
+  const noCandleKey = isTargetTrigger ? 'no_reentry_on_target_candle' : 'no_reentry_on_sl_candle';
+  const noCandleLabel = isTargetTrigger ? 'No Re-Entry on Target Candle' : 'No Re-Entry on SL Candle';
+
+  const isEnabled = !!(
+    reCfg.re_asap_enabled ||
+    reCfg.recost_enabled ||
+    reCfg[specificKey] ||
+    reCfg.rehigh_enabled ||
+    reCfg.relow_enabled ||
+    reCfg.lazy_leg_enabled
+  );
+
+  const commitCfg = (nextCfg) => {
+    if (isTargetTrigger) {
+      onLegChange({ ...leg, target_reentry: nextCfg });
+    } else {
+      onLegChange(nextCfg);
+    }
+  };
+
+  const getPrimaryType = () => (
+    reCfg[specificKey] ? specificType : (reCfg.rehigh_enabled ? 'RE_HIGH' : (reCfg.relow_enabled ? 'RE_LOW' : 'RE_COST'))
+  );
+
+  const handleConditionChange = (idx, updatedCond) => {
+    const nextConditions = [...conditions];
+    if (idx === 0) {
+      updatedCond = { ...updatedCond, type: getPrimaryType() };
+    }
+    nextConditions[idx] = updatedCond;
+    const currentMode = nextConditions[0]?.type || 'RE_COST';
+    onLegChange(syncReentryConditions(leg, nextConditions, currentMode, triggerType));
+  };
+
+  const handleRemoveCondition = (idx) => {
+    if (idx === 0 || conditions.length <= 1) return;
+    const nextConditions = conditions.filter((_, i) => i !== idx);
+    const currentMode = nextConditions[0]?.type || 'RE_COST';
+    onLegChange(syncReentryConditions(leg, nextConditions, currentMode, triggerType));
+  };
+
+  const handleOperatorChange = (idx, op) => {
+    const nextConditions = [...conditions];
+    nextConditions[idx] = { ...nextConditions[idx], operator: op };
+    commitCfg({ ...reCfg, reentry_conditions: nextConditions });
+  };
+
+  const handleAddCondition = (operator = 'OR') => {
+    if (conditions.length >= 5) return;
+    const baseType = conditions[0]?.type || getPrimaryType();
+    const newCond = createDefaultReentryCondition(baseType, operator);
+    const nextConditions = [...conditions, newCond];
+    commitCfg({ ...reCfg, reentry_conditions: nextConditions });
+  };
+
+  const currentSelectValue = reCfg.lazy_leg_enabled
+    ? 'LAZY_LEG'
+    : reCfg.recost_enabled
+      ? 'RE_COST'
+      : reCfg[specificKey]
+        ? specificType
+        : reCfg.rehigh_enabled
+          ? 'RE_HIGH'
+          : reCfg.relow_enabled
+            ? 'RE_LOW'
+            : 'RE_ASAP';
+
+  const isConditionBased = !!(reCfg.recost_enabled || reCfg[specificKey] || reCfg.rehigh_enabled || reCfg.relow_enabled);
+  const sectionIdPrefix = `${idPrefix}-${isTargetTrigger ? 'tgt' : 'sl'}`;
+
+  return (
+    <div className="w-full pt-2 border-t border-dashed border-gray-100 space-y-2">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+        <div className="flex items-center justify-between w-full sm:max-w-[280px]">
+          <Label className="text-[10px] font-medium text-gray-700 uppercase tracking-tight">{title}</Label>
+          <Switch
+            disabled={isReadOnly}
+            checked={isEnabled}
+            onCheckedChange={(val) => {
+              if (val) {
+                const defaultCond = createDefaultReentryCondition('RE_COST');
+                const baseLeg = isTargetTrigger
+                  ? { ...leg, target_reentry: { ...(leg.target_reentry || DEFAULT_TARGET_REENTRY), re_asap_enabled: false, lazy_leg_enabled: false } }
+                  : { ...leg, re_asap_enabled: false, lazy_leg_enabled: false };
+                onLegChange(syncReentryConditions(baseLeg, [defaultCond], 'RE_COST', triggerType));
+              } else {
+                commitCfg({
+                  ...reCfg,
+                  re_asap_enabled: false,
+                  recost_enabled: false,
+                  [specificKey]: false,
+                  rehigh_enabled: false,
+                  relow_enabled: false,
+                  lazy_leg_enabled: false
+                });
+              }
+            }}
+          />
+        </div>
+
+        {isEnabled && (
+          <div className="w-full sm:max-w-[180px] animate-in fade-in slide-in-from-top-1">
+            <Select
+              disabled={isReadOnly}
+              value={currentSelectValue}
+              onValueChange={(v) => {
+                const isReHigh = v === 'RE_HIGH';
+                const isReLow = v === 'RE_LOW';
+                const isReCost = v === 'RE_COST';
+                const isReSpecific = v === specificType;
+                const isLazy = v === 'LAZY_LEG';
+                const isAsap = v === 'RE_ASAP';
+
+                if (isReCost || isReSpecific || isReHigh || isReLow) {
+                  const curConditions = getReentryConditions(leg, triggerType);
+                  const updatedConditions = curConditions.map((c, i) => {
+                    if (i === 0) {
+                      let defaultMode = 'RECOST_PLUS_PCT';
+                      let defaultMntmMode = 'RECOST_PLUS_PCT';
+                      if (v === 'RE_SL') {
+                        defaultMode = 'RESL_PLUS_PCT';
+                        defaultMntmMode = 'RESL_PLUS_PCT';
+                      } else if (v === 'RE_TARGET') {
+                        defaultMode = 'RETGT_PLUS_PCT';
+                        defaultMntmMode = 'RETGT_PLUS_PCT';
+                      } else if (isReHigh) {
+                        defaultMode = 'REHIGH_MINUS_PTS';
+                        defaultMntmMode = 'REHIGH_PLUS_PTS';
+                      } else if (isReLow) {
+                        defaultMode = 'RELOW_PLUS_PTS';
+                        defaultMntmMode = 'RELOW_PLUS_PTS';
+                      }
+                      return {
+                        ...c,
+                        type: v,
+                        mntm_mode: defaultMntmMode,
+                        ...(isReCost ? { recost_mode: c.recost_mode || defaultMode } : {}),
+                        ...(v === 'RE_SL' ? { resl_mode: c.resl_mode || defaultMode } : {}),
+                        ...(v === 'RE_TARGET' ? { retgt_mode: c.retgt_mode || defaultMode } : {}),
+                        ...(isReHigh ? { rehigh_mode: c.rehigh_mode || defaultMode } : {}),
+                        ...(isReLow ? { relow_mode: c.relow_mode || defaultMode } : {})
+                      };
+                    }
+                    return c;
+                  });
+
+                  const baseLeg = isTargetTrigger
+                    ? { ...leg, target_reentry: { ...reCfg, re_asap_enabled: false, lazy_leg_enabled: false } }
+                    : { ...leg, re_asap_enabled: false, lazy_leg_enabled: false };
+                  onLegChange(syncReentryConditions(baseLeg, updatedConditions, v, triggerType));
+                } else {
+                  commitCfg({
+                    ...reCfg,
+                    re_asap_enabled: isAsap,
+                    recost_enabled: false,
+                    [specificKey]: false,
+                    rehigh_enabled: false,
+                    relow_enabled: false,
+                    lazy_leg_enabled: isLazy,
+                    lazy_leg: isLazy ? (reCfg.lazy_leg || createDefaultLeg()) : reCfg.lazy_leg
+                  });
+                }
+              }}
+            >
+              <SelectTrigger className="h-9 w-full rounded-lg text-[12px] bg-background border-input">
+                <SelectValue placeholder="Type" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="RE_ASAP">RE ASAP</SelectItem>
+                <SelectItem value="RE_COST">RE COST</SelectItem>
+                <SelectItem value={specificType}>{isTargetTrigger ? 'RE TARGET' : 'RE SL'}</SelectItem>
+                <SelectItem value="RE_HIGH">RE HIGH</SelectItem>
+                <SelectItem value="RE_LOW">RE LOW</SelectItem>
+                <SelectItem value="LAZY_LEG">LAZY LEG</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+        )}
+      </div>
+
+      {isEnabled && (
+        <div className="w-full pt-2 border-t border-dashed border-gray-100 animate-in fade-in slide-in-from-top-2">
+          <div className="flex items-end justify-between gap-4 mb-3 flex-wrap">
+            <div className="flex items-center gap-1.5 pb-1">
+              <input
+                type="checkbox"
+                id={`no-reentry-candle-${sectionIdPrefix}`}
+                disabled={isReadOnly}
+                className="w-3.5 h-3.5 rounded text-blue-600 focus:ring-blue-500 cursor-pointer"
+                checked={reCfg[noCandleKey] || false}
+                onChange={(e) => commitCfg({ ...reCfg, [noCandleKey]: e.target.checked })}
+              />
+              <Label htmlFor={`no-reentry-candle-${sectionIdPrefix}`} className="text-[10px] cursor-pointer whitespace-nowrap text-gray-700 font-medium">
+                {noCandleLabel}
+              </Label>
+            </div>
+
+            {isConditionBased && (
+              <div className="space-y-1">
+                <Label className="text-[9px] font-medium uppercase tracking-wider text-muted-foreground block">
+                  Max Entries
+                </Label>
+                <Select
+                  disabled={isReadOnly}
+                  value={(reCfg.max_reentry || 1).toString()}
+                  onValueChange={(v) => commitCfg({ ...reCfg, max_reentry: parseInt(v, 10) })}
+                >
+                  <SelectTrigger className="h-8 w-[120px] rounded-lg text-[11px] bg-background border-input">
+                    <SelectValue placeholder="Entries" />
+                  </SelectTrigger>
+                  <SelectContent className="max-h-[250px]">
+                    {Array.from({ length: 20 }, (_, i) => i + 1).map((num) => (
+                      <SelectItem key={`${sectionIdPrefix}-max-${num}`} value={num.toString()}>
+                        {num} {num === 1 ? 'Entry' : 'Entries'}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            )}
+          </div>
+
+          {reCfg.re_asap_enabled && (
+            <div className="space-y-1.5">
+              <div className="w-full max-w-[150px]">
+                <Label className="text-[9px] font-medium uppercase tracking-wider text-muted-foreground block mb-1">Max Entries</Label>
+                <Select
+                  disabled={isReadOnly}
+                  value={(reCfg.re_asap_max_entries || 1).toString()}
+                  onValueChange={(v) => commitCfg({ ...reCfg, re_asap_max_entries: parseInt(v, 10) })}
+                >
+                  <SelectTrigger className="h-9 w-full rounded-lg text-[12px] bg-background border-input">
+                    <SelectValue placeholder="Max Entries" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {Array.from({ length: 20 }, (_, i) => i + 1).map(num => (
+                      <SelectItem key={`${sectionIdPrefix}-max-re-asap-${num}`} value={num.toString()}>
+                        {num}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+          )}
+
+          {isConditionBased && (
+            <div className="space-y-3">
+              {conditions.map((cond, condIdx) => (
+                <ReentryConditionBlock
+                  key={cond.id || `${sectionIdPrefix}-cond-${condIdx}`}
+                  cond={cond}
+                  condIdx={condIdx}
+                  totalConditions={conditions.length}
+                  idPrefix={`${sectionIdPrefix}-cond-${condIdx}`}
+                  legSide={leg.side}
+                  defaultStopLoss={leg.stop_loss}
+                  defaultTargetValue={leg.target_value}
+                  defaultTslMove={leg.tsl_move}
+                  defaultTslTrail={leg.tsl_trail}
+                  reentryTrigger={triggerType}
+                  isReadOnly={isReadOnly}
+                  onChange={(updatedCond) => handleConditionChange(condIdx, updatedCond)}
+                  onRemove={() => handleRemoveCondition(condIdx)}
+                  onOperatorChange={(op) => handleOperatorChange(condIdx, op)}
+                />
+              ))}
+
+              {!isReadOnly && (
+                <div className="flex items-center gap-2 pt-1 flex-wrap">
+                  {conditions.length < 5 ? (
+                    <>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-8 text-[11px] font-semibold border-amber-500/40 text-amber-700 bg-amber-50/50 hover:bg-amber-100/80 gap-1.5"
+                        onClick={() => handleAddCondition('OR')}
+                      >
+                        <Plus className="w-3.5 h-3.5 text-amber-600" />
+                        Add OR Condition
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-8 text-[11px] font-semibold border-indigo-500/40 text-indigo-700 bg-indigo-50/50 hover:bg-indigo-100/80 gap-1.5"
+                        onClick={() => handleAddCondition('AND')}
+                      >
+                        <Plus className="w-3.5 h-3.5 text-indigo-600" />
+                        Add AND Condition
+                      </Button>
+                    </>
+                  ) : (
+                    <span className="text-[11px] font-medium text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1">
+                      Maximum 5 conditions reached
+                    </span>
+                  )}
+                  <span className="text-[10px] text-muted-foreground ml-auto font-mono">
+                    ({conditions.length}/5)
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
+
+          {reCfg.lazy_leg_enabled && reCfg.lazy_leg && (
+            <div className="animate-in slide-in-from-top-2">
+              {isReadOnly ? (
+                <LegConfiguration
+                  leg={reCfg.lazy_leg}
+                  legIndex={legIndex}
+                  onChange={(newLazyLeg) => commitCfg({ ...reCfg, lazy_leg: newLazyLeg })}
+                  onRemove={() => {}}
+                  onCopy={() => {}}
+                  canRemove={false}
+                  isRecursive={true}
+                  level={level + 1}
+                  isReadOnly={true}
+                />
+              ) : (
+                <>
+                  <div className="flex items-center justify-between p-2.5 bg-orange-50/50 border border-orange-200 rounded-lg group hover:border-orange-300 transition-all cursor-pointer" onClick={() => setIsLazyModalOpen(true)}>
+                    <div className="flex items-center gap-2">
+                      <div className="h-8 w-8 bg-orange-500/10 text-orange-600 rounded flex items-center justify-center font-bold text-[11px]">
+                        L
+                      </div>
+                      <div>
+                        <p className="text-[9px] font-black text-orange-600 uppercase tracking-widest">
+                          {isTargetTrigger ? 'Target ' : 'SL '}Lazy Leg Lvl {level + 1}
+                        </p>
+                        <p className="text-[10px] font-medium text-slate-700">{getLegSummary(reCfg.lazy_leg)}</p>
+                      </div>
+                    </div>
+                    <Button variant="ghost" size="sm" className="h-7 rounded-md text-[10px] group-hover:bg-orange-100/50">
+                      <Settings2 className="h-3.5 w-3.5 mr-1" /> Config
+                    </Button>
+                  </div>
+                  <LazyLegModal
+                    isOpen={isLazyModalOpen}
+                    onClose={() => setIsLazyModalOpen(false)}
+                    leg={reCfg.lazy_leg}
+                    onChange={(newLazyLeg) => commitCfg({ ...reCfg, lazy_leg: newLazyLeg })}
+                    legIndex={legIndex}
+                    level={level + 1}
+                  />
+                </>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
+
 const LegConfiguration = ({ leg, legIndex, onChange, onRemove, onCopy, canRemove, isRecursive = false, level = 0, isReadOnly = false }) => {
  const idPrefix = isRecursive ?`lazy-${level}-${legIndex}` :`leg-${legIndex}`;
- const [isLazyModalOpen, setIsLazyModalOpen] = useState(false);
- const conditions = getReentryConditions(leg);
-
- const handleConditionChange = (idx, updatedCond) => {
-   const nextConditions = [...conditions];
-   if (idx === 0) {
-     const primaryType = leg.resl_enabled ? 'RE_SL' : leg.rehigh_enabled ? 'RE_HIGH' : leg.relow_enabled ? 'RE_LOW' : 'RE_COST';
-     updatedCond = { ...updatedCond, type: primaryType };
-   }
-   nextConditions[idx] = updatedCond;
-   const currentMode = nextConditions[0]?.type || 'RE_COST';
-   onChange(syncReentryConditions(leg, nextConditions, currentMode));
- };
-
- const handleRemoveCondition = (idx) => {
-   if (idx === 0 || conditions.length <= 1) return;
-   const nextConditions = conditions.filter((_, i) => i !== idx);
-   const currentMode = nextConditions[0]?.type || 'RE_COST';
-   onChange(syncReentryConditions(leg, nextConditions, currentMode));
- };
-
- const handleOperatorChange = (idx, op) => {
-   const nextConditions = [...conditions];
-   nextConditions[idx] = { ...nextConditions[idx], operator: op };
-   onChange({ ...leg, reentry_conditions: nextConditions });
- };
-
- const handleAddCondition = (operator = 'OR') => {
-   if (conditions.length >= 5) return;
-   const baseType = conditions[0]?.type || (leg.resl_enabled ? 'RE_SL' : leg.rehigh_enabled ? 'RE_HIGH' : leg.relow_enabled ? 'RE_LOW' : 'RE_COST');
-   const newCond = createDefaultReentryCondition(baseType, operator);
-   const nextConditions = [...conditions, newCond];
-   onChange({ ...leg, reentry_conditions: nextConditions });
- };
 
  return (
  <div className={`p-2 rounded-lg border-2 transition-all duration-300 ${isRecursive ?'bg-muted/30 border-dashed mt-2 ml-4 md:ml-6 border-primary/20' :'bg-card border-primary/10 hover:border-primary/30'}`}>
@@ -1269,11 +1826,12 @@ const LegConfiguration = ({ leg, legIndex, onChange, onRemove, onCopy, canRemove
  </div>
 
  {/* Risk Management Section */}
- <div className="w-full flex flex-col lg:flex-row items-start gap-2 lg:gap-4 pt-2 border-t border-dashed border-gray-100 mt-2">
- <div className="w-full lg:flex-1 space-y-1.5">
- <div className="flex items-center justify-between w-full lg:max-w-[280px]">
+ <div className="w-full grid grid-cols-1 lg:grid-cols-3 gap-3 pt-2 border-t border-dashed border-gray-100 mt-2">
+ <div className="w-full min-w-0 space-y-1.5">
+ <div className="flex items-center justify-between w-full">
  <Label className="text-[10px] font-medium text-gray-700">Stop Loss</Label>
  <Switch
+ disabled={isReadOnly}
  checked={leg.sl_enabled !== false}
  onCheckedChange={(val) => onChange({ ...leg, sl_enabled: val })}
  />
@@ -1281,8 +1839,9 @@ const LegConfiguration = ({ leg, legIndex, onChange, onRemove, onCopy, canRemove
 
  {leg.sl_enabled !== false && (
  <div className="flex flex-wrap items-center gap-2 animate-in fade-in slide-in-from-top-1">
- <div className="flex-1 min-w-[100px] sm:min-w-[120px]">
+ <div className="flex-1 min-w-[90px]">
  <Select
+ disabled={isReadOnly}
  value={leg.sl_type ||'PERCENTAGE'}
  onValueChange={(v) => onChange({ ...leg, sl_type: v })}
  >
@@ -1296,8 +1855,9 @@ const LegConfiguration = ({ leg, legIndex, onChange, onRemove, onCopy, canRemove
  </Select>
  </div>
 
- <div className="flex-1 min-w-[60px] sm:flex-none sm:w-[80px]">
+ <div className="flex-1 min-w-[60px] sm:flex-none sm:w-[75px]">
  <Input
+ disabled={isReadOnly}
  className="h-9 w-full rounded-lg text-[11px] transition-all focus:ring-emerald-500"
  type="number"
  value={leg.stop_loss}
@@ -1310,6 +1870,7 @@ const LegConfiguration = ({ leg, legIndex, onChange, onRemove, onCopy, canRemove
  {leg.sl_enabled !== false && (
   <div className="flex items-center space-x-2 mt-2 p-2 bg-slate-50 border border-slate-100 rounded-md">
     <Switch
+      disabled={isReadOnly}
       checked={leg.sl_multiplier_entry_candle || false}
       onCheckedChange={(val) => onChange({ ...leg, sl_multiplier_entry_candle: val })}
     />
@@ -1318,6 +1879,7 @@ const LegConfiguration = ({ leg, legIndex, onChange, onRemove, onCopy, canRemove
     </Label>
     {leg.sl_multiplier_entry_candle && (
       <Input
+        disabled={isReadOnly}
         className="h-7 w-[60px] text-[10px]"
         type="number"
         step="0.1"
@@ -1332,6 +1894,7 @@ const LegConfiguration = ({ leg, legIndex, onChange, onRemove, onCopy, canRemove
  {leg.sl_enabled !== false && !leg.simple_mntm_enabled && (
   <div className="flex items-center space-x-2 mt-2 p-2 bg-slate-50 border border-slate-100 rounded-md">
     <Switch
+      disabled={isReadOnly}
       checked={leg.is_sl_price_on_candle_open || false}
       onCheckedChange={(val) => onChange({ ...leg, is_sl_price_on_candle_open: val, sl_price_on_candle_open: val, sl_based_on_candle_open: val })}
       id={`${idPrefix}-is-sl-price-candle-open`}
@@ -1343,10 +1906,95 @@ const LegConfiguration = ({ leg, legIndex, onChange, onRemove, onCopy, canRemove
  )}
  </div>
 
- <div className="w-full lg:flex-1 space-y-1.5">
- <div className="flex items-center justify-between w-full lg:max-w-[280px]">
+ <div className="w-full min-w-0 space-y-1.5">
+ <div className="flex items-center justify-between w-full">
+ <Label className="text-[10px] font-medium text-gray-700">Target</Label>
+ <Switch
+ disabled={isReadOnly}
+ checked={leg.target_enabled || false}
+ onCheckedChange={(val) => onChange({
+   ...leg,
+   target_enabled: val,
+   target_type: leg.target_type || 'PERCENTAGE',
+   target_value: leg.target_value !== undefined ? leg.target_value : 10
+ })}
+ />
+ </div>
+
+ {leg.target_enabled && (
+ <div className="flex flex-wrap items-center gap-2 animate-in fade-in slide-in-from-top-1">
+ <div className="flex-1 min-w-[90px]">
+ <Select
+ disabled={isReadOnly}
+ value={leg.target_type || 'PERCENTAGE'}
+ onValueChange={(v) => onChange({ ...leg, target_type: v })}
+ >
+ <SelectTrigger className="h-9 w-full rounded-lg text-[11px] bg-background border-input">
+ <SelectValue placeholder="Type" />
+ </SelectTrigger>
+ <SelectContent>
+ <SelectItem value="PERCENTAGE">Percentage (%)</SelectItem>
+ <SelectItem value="POINTS">Points (Pts)</SelectItem>
+ </SelectContent>
+ </Select>
+ </div>
+
+ <div className="flex-1 min-w-[60px] sm:flex-none sm:w-[75px]">
+ <Input
+ disabled={isReadOnly}
+ className="h-9 w-full rounded-lg text-[11px] transition-all focus:ring-emerald-500"
+ type="number"
+ value={leg.target_value !== undefined ? leg.target_value : 10}
+ onChange={(e) => onChange({ ...leg, target_value: e.target.value === '' ? 0 : parseFloat(e.target.value) })}
+ />
+ </div>
+ </div>
+ )}
+
+ {leg.target_enabled && (
+  <div className="flex items-center space-x-2 mt-2 p-2 bg-slate-50 border border-slate-100 rounded-md">
+    <Switch
+      disabled={isReadOnly}
+      checked={leg.target_multiplier_entry_candle || false}
+      onCheckedChange={(val) => onChange({ ...leg, target_multiplier_entry_candle: val })}
+    />
+    <Label className="text-[10px] font-medium text-slate-700 leading-tight flex-1">
+      Target Multiplier on Entry Candle
+    </Label>
+    {leg.target_multiplier_entry_candle && (
+      <Input
+        disabled={isReadOnly}
+        className="h-7 w-[60px] text-[10px]"
+        type="number"
+        step="0.1"
+        placeholder="x2"
+        value={leg.target_multiplier_value || ""}
+        onChange={(e) => onChange({ ...leg, target_multiplier_value: parseFloat(e.target.value) })}
+      />
+    )}
+  </div>
+ )}
+
+ {leg.target_enabled && !leg.simple_mntm_enabled && (
+  <div className="flex items-center space-x-2 mt-2 p-2 bg-slate-50 border border-slate-100 rounded-md">
+    <Switch
+      disabled={isReadOnly}
+      checked={leg.is_target_price_on_candle_open || false}
+      onCheckedChange={(val) => onChange({ ...leg, is_target_price_on_candle_open: val })}
+      id={`${idPrefix}-is-target-price-candle-open`}
+    />
+    <Label htmlFor={`${idPrefix}-is-target-price-candle-open`} className="text-[10px] font-medium text-slate-700 leading-tight flex-1 cursor-pointer">
+      Target Price on Entry Candle Open
+    </Label>
+  </div>
+ )}
+ </div>
+
+ <div className="w-full min-w-0 space-y-1.5">
+ <div className="flex items-center justify-between w-full">
  <Label className="text-[10px] font-medium text-gray-700">Trailing Stop Loss</Label>
  <Switch
+ disabled={isReadOnly}
  checked={leg.tsl_enabled || false}
  onCheckedChange={(val) => onChange({ ...leg, tsl_enabled: val })}
  />
@@ -1545,280 +2193,29 @@ const LegConfiguration = ({ leg, legIndex, onChange, onRemove, onCopy, canRemove
  )}
  </div>
 
- {/* RE-ENTRY */}
- <div className="w-full lg:flex-1 space-y-1.5">
- <div className="flex items-center justify-between w-full lg:max-w-[280px]">
- <Label className="text-[10px] font-medium text-gray-700 uppercase tracking-tight">RE-Entry</Label>
- <Switch
- checked={leg.re_asap_enabled || leg.recost_enabled || leg.resl_enabled || leg.rehigh_enabled || leg.relow_enabled || leg.lazy_leg_enabled || false}
- onCheckedChange={(val) => {
- if (val) {
- const defaultCond = createDefaultReentryCondition('RE_COST');
- onChange(syncReentryConditions({
- ...leg,
- re_asap_enabled: false,
- lazy_leg_enabled: false
- }, [defaultCond], 'RE_COST'));
- } else {
- onChange({
- ...leg,
- re_asap_enabled: false,
- recost_enabled: false,
- resl_enabled: false,
- rehigh_enabled: false,
- relow_enabled: false,
- lazy_leg_enabled: false
- });
- }
- }}
- />
  </div>
 
- {(leg.re_asap_enabled || leg.recost_enabled || leg.resl_enabled || leg.rehigh_enabled || leg.relow_enabled || leg.lazy_leg_enabled) && (
- <div className="animate-in fade-in slide-in-from-top-1">
- <div className="w-full max-w-[180px]">
- <Select
- value={leg.lazy_leg_enabled ?'LAZY_LEG' : (leg.recost_enabled ?'RE_COST' : (leg.resl_enabled ?'RE_SL' : (leg.rehigh_enabled ?'RE_HIGH' : (leg.relow_enabled ?'RE_LOW' :'RE_ASAP'))))}
- onValueChange={(v) => {
- const isReHigh = v ==='RE_HIGH';
- const isReLow = v ==='RE_LOW';
- const isReCost = v ==='RE_COST';
- const isReSl = v ==='RE_SL';
- const isLazy = v ==='LAZY_LEG';
- const isAsap = v ==='RE_ASAP';
-
- if (isReCost || isReSl || isReHigh || isReLow) {
-   const curConditions = getReentryConditions(leg);
-   const updatedConditions = curConditions.map((c, i) => {
-     if (i === 0) {
-       let defaultMode = 'RECOST_PLUS_PCT';
-       let defaultMntmMode = 'RECOST_PLUS_PCT';
-       if (isReSl) {
-         defaultMode = 'RESL_PLUS_PCT';
-         defaultMntmMode = 'RESL_PLUS_PCT';
-       } else if (isReHigh) {
-         defaultMode = 'REHIGH_MINUS_PTS';
-         defaultMntmMode = 'REHIGH_PLUS_PTS';
-       } else if (isReLow) {
-         defaultMode = 'RELOW_PLUS_PTS';
-         defaultMntmMode = 'RELOW_PLUS_PTS';
-       }
-       return {
-         ...c,
-         type: v,
-         mntm_mode: defaultMntmMode,
-         ...(isReCost ? { recost_mode: c.recost_mode || defaultMode } : {}),
-         ...(isReSl ? { resl_mode: c.resl_mode || defaultMode } : {}),
-         ...(isReHigh ? { rehigh_mode: c.rehigh_mode || defaultMode } : {}),
-         ...(isReLow ? { relow_mode: c.relow_mode || defaultMode } : {})
-       };
-     }
-     return c;
-   });
-
-   onChange(syncReentryConditions({
-     ...leg,
-     re_asap_enabled: false,
-     lazy_leg_enabled: false
-   }, updatedConditions, v));
- } else {
-   onChange({
-     ...leg,
-     re_asap_enabled: isAsap,
-     recost_enabled: false,
-     resl_enabled: false,
-     rehigh_enabled: false,
-     relow_enabled: false,
-     lazy_leg_enabled: isLazy,
-     lazy_leg: isLazy ? (leg.lazy_leg || { ...DEFAULT_LEG }) : leg.lazy_leg
-   });
- }
- }}
- >
- <SelectTrigger className="h-9 w-full rounded-lg text-[12px] bg-background border-input">
- <SelectValue placeholder="Type" />
- </SelectTrigger>
- <SelectContent>
- <SelectItem value="RE_ASAP">RE ASAP</SelectItem>
- <SelectItem value="RE_COST">RE COST</SelectItem>
- <SelectItem value="RE_SL">RE SL</SelectItem>
- <SelectItem value="RE_HIGH">RE HIGH</SelectItem>
- <SelectItem value="RE_LOW">RE LOW</SelectItem>
- <SelectItem value="LAZY_LEG">LAZY LEG</SelectItem>
- </SelectContent>
- </Select>
- </div>
- </div>
- )}
- </div>
- </div>
-
- {/* Re-Entry Configurations */}
- {(leg.re_asap_enabled || leg.recost_enabled || leg.resl_enabled || leg.rehigh_enabled || leg.relow_enabled || leg.lazy_leg_enabled) && (
- <div className="w-full pt-2 border-t border-dashed border-gray-100 mt-2 animate-in fade-in slide-in-from-top-2">
- <div className="flex items-end justify-between gap-4 mb-3 flex-wrap">
- <div className="flex items-center gap-1.5 pb-1">
- <input
- type="checkbox"
- id={`no-reentry-sl-candle-${idPrefix}`}
- className="w-3.5 h-3.5 rounded text-blue-600 focus:ring-blue-500 cursor-pointer"
- checked={leg.no_reentry_on_sl_candle || false}
- onChange={(e) => onChange({ ...leg, no_reentry_on_sl_candle: e.target.checked })}
- />
- <Label htmlFor={`no-reentry-sl-candle-${idPrefix}`} className="text-[10px] cursor-pointer whitespace-nowrap text-gray-700 font-medium">No Re-Entry on SL Candle</Label>
- </div>
-
- {(leg.recost_enabled || leg.resl_enabled || leg.rehigh_enabled || leg.relow_enabled) && (
- <div className="space-y-1">
- <Label className="text-[9px] font-medium uppercase tracking-wider text-muted-foreground block">
- Max Entries
- </Label>
- <Select
- disabled={isReadOnly}
- value={(leg.max_reentry || 1).toString()}
- onValueChange={(v) => onChange({ ...leg, max_reentry: parseInt(v, 10) })}
- >
- <SelectTrigger className="h-8 w-[120px] rounded-lg text-[11px] bg-background border-input">
- <SelectValue placeholder="Entries" />
- </SelectTrigger>
- <SelectContent className="max-h-[250px]">
- {Array.from({ length: 20 }, (_, i) => i + 1).map((num) => (
- <SelectItem key={`${idPrefix}-max-${num}`} value={num.toString()}>
- {num} {num === 1 ? 'Entry' : 'Entries'}
- </SelectItem>
- ))}
- </SelectContent>
- </Select>
- </div>
- )}
- </div>
- {leg.re_asap_enabled && (
- <div className="space-y-1.5">
- <div className="w-full max-w-[150px]">
- <Label className="text-[9px] font-medium uppercase tracking-wider text-muted-foreground block mb-1">Max Entries</Label>
- <Select
- value={(leg.re_asap_max_entries || 1).toString()}
- onValueChange={(v) => onChange({ ...leg, re_asap_max_entries: parseInt(v) })}
- >
- <SelectTrigger className="h-9 w-full rounded-lg text-[12px] bg-background border-input">
- <SelectValue placeholder="Max Entries" />
- </SelectTrigger>
- <SelectContent>
- {Array.from({ length: 20 }, (_, i) => i + 1).map(num => (
- <SelectItem key={`${idPrefix}-max-re-asap-${num}`} value={num.toString()}>
- {num}
- </SelectItem>
- ))}
- </SelectContent>
- </Select>
- </div>
- </div>
- )}
-
-  {/* Condition Blocks for RE COST, RE SL, RE HIGH, RE LOW */}
-  {(leg.recost_enabled || leg.resl_enabled || leg.rehigh_enabled || leg.relow_enabled) && (
-  <div className="space-y-3">
-  {conditions.map((cond, condIdx) => (
-    <ReentryConditionBlock
-      key={cond.id || `cond-${condIdx}`}
-      cond={cond}
-      condIdx={condIdx}
-      totalConditions={conditions.length}
-      idPrefix={`${idPrefix}-cond-${condIdx}`}
-      legSide={leg.side}
-      defaultStopLoss={leg.stop_loss}
-      defaultTslMove={leg.tsl_move}
-      defaultTslTrail={leg.tsl_trail}
-      isReadOnly={isReadOnly}
-      onChange={(updatedCond) => handleConditionChange(condIdx, updatedCond)}
-      onRemove={() => handleRemoveCondition(condIdx)}
-      onOperatorChange={(op) => handleOperatorChange(condIdx, op)}
-    />
-  ))}
-
-  {!isReadOnly && (
-    <div className="flex items-center gap-2 pt-1 flex-wrap">
-      {conditions.length < 5 ? (
-        <>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="h-8 text-[11px] font-semibold border-amber-500/40 text-amber-700 bg-amber-50/50 hover:bg-amber-100/80 gap-1.5"
-            onClick={() => handleAddCondition('OR')}
-          >
-            <Plus className="w-3.5 h-3.5 text-amber-600" />
-            Add OR Condition
-          </Button>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="h-8 text-[11px] font-semibold border-indigo-500/40 text-indigo-700 bg-indigo-50/50 hover:bg-indigo-100/80 gap-1.5"
-            onClick={() => handleAddCondition('AND')}
-          >
-            <Plus className="w-3.5 h-3.5 text-indigo-600" />
-            Add AND Condition
-          </Button>
-        </>
-      ) : (
-        <span className="text-[11px] font-medium text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1">
-          Maximum 5 conditions reached
-        </span>
-      )}
-      <span className="text-[10px] text-muted-foreground ml-auto font-mono">
-        ({conditions.length}/5)
-      </span>
-    </div>
-  )}
-  </div>
-  )}
-
- {leg.lazy_leg_enabled && leg.lazy_leg && (
- <div className="animate-in slide-in-from-top-2">
- {isReadOnly ? (
- <LegConfiguration
- leg={leg.lazy_leg}
+ <ReentrySection
+ title="RE-Entry on SL"
+ triggerType="SL"
+ leg={leg}
+ onLegChange={onChange}
  legIndex={legIndex}
- onChange={(newLazyLeg) => onChange({ ...leg, lazy_leg: newLazyLeg })}
- onRemove={() => {}}
- onCopy={() => {}}
- canRemove={false}
- isRecursive={true}
- level={level + 1}
- isReadOnly={true}
+ level={level}
+ idPrefix={idPrefix}
+ isReadOnly={isReadOnly}
  />
- ) : (
- <>
- <div className="flex items-center justify-between p-2.5 bg-orange-50/50 border border-orange-200 rounded-lg group hover:border-orange-300 transition-all cursor-pointer" onClick={() => setIsLazyModalOpen(true)}>
- <div className="flex items-center gap-2">
- <div className="h-8 w-8 bg-orange-500/10 text-orange-600 rounded flex items-center justify-center font-bold text-[11px]">
- L
- </div>
- <div>
- <p className="text-[9px] font-black text-orange-600 uppercase tracking-widest">Lazy Leg Lvl {level + 1}</p>
- <p className="text-[10px] font-medium text-slate-700">{getLegSummary(leg.lazy_leg)}</p>
- </div>
- </div>
- <Button variant="ghost" size="sm" className="h-7 rounded-md text-[10px] group-hover:bg-orange-100/50">
- <Settings2 className="h-3.5 w-3.5 mr-1" /> Config
- </Button>
- </div>
- <LazyLegModal
- isOpen={isLazyModalOpen}
- onClose={() => setIsLazyModalOpen(false)}
- leg={leg.lazy_leg}
- onChange={(newLazyLeg) => onChange({ ...leg, lazy_leg: newLazyLeg })}
- legIndex={legIndex}
- level={level + 1}
- />
- </>
- )}
- </div>
- )}
 
- </div>
- )}
+ <ReentrySection
+ title="RE-Entry on Target"
+ triggerType="TARGET"
+ leg={leg}
+ onLegChange={onChange}
+ legIndex={legIndex}
+ level={level}
+ idPrefix={idPrefix}
+ isReadOnly={isReadOnly}
+ />
  </div>
  </div>
  );
@@ -2151,7 +2548,7 @@ export const StrategyFormContent = ({ config, setConfig, editingId, setEditingId
  variant="outline"
  className="h-8 gap-2 rounded-lg text-[10px]"
  onClick={() => {
- const next = [...config.legs, { ...DEFAULT_LEG }];
+ const next = [...config.legs, createDefaultLeg()];
  setConfig({ ...config, legs: next });
  }}
  >
@@ -2773,7 +3170,7 @@ export const StrategyBuilder = ({ isConnected, onBacktestComplete }) => {
  is_sl_price_on_candle_open: false,
  sl_based_on_candle_open: false,
  legs: [
-  { strike_criteria:'STRIKE_TYPE', option_type:'CE', strike:'ATM', premium: 0, side:'BUY', lots: 1, sl_type:'PERCENTAGE', stop_loss: 10, is_sl_price_on_candle_open: false, simple_mntm_enabled: false, simple_mntm_type:'NORMAL', simple_mntm_mode:'SIMPLE_PLUS_PCT', simple_mntm_value: 0, simple_mntm_target_on_close: false, recost_enabled: false, recost_mode:'RECOST_PLUS_PCT', recost_value: 0, max_reentry: 1, no_reentry_on_sl_candle: false, reentry_sl_enabled: false, reentry_sl_type:'PERCENTAGE', reentry_sl_value: 10, reentry_tsl_enabled: false, reentry_tsl_type:'PERCENTAGE', reentry_tsl_move: 0, reentry_tsl_trail: 0, re_asap_enabled: false, re_asap_max_entries: 1, lazy_leg_enabled: false, lazy_leg: null, tsl_enabled: false, tsl_type:'PERCENTAGE', tsl_move: 0, reentry_conditions: [] }
+  createDefaultLeg()
  ]
  });
 
@@ -4220,7 +4617,7 @@ export const StrategyBuilder = ({ isConnected, onBacktestComplete }) => {
  <span className="text-primary font-medium text-[10px] font-mono">{l.entryTime ||"---"}</span>
  <span className="text-muted-foreground text-[10px] font-mono">|</span>
  <span className="text-[10px] font-mono text-muted-foreground">Entry:{(l.entryPrice || 0).toFixed(2)}</span>
- {((l.is_sl_price_on_candle_open || l.leg?.is_sl_price_on_candle_open || l.leg?.sl_price_on_candle_open || l.leg?.sl_based_on_candle_open) && l.entryCandleOpen != null) && (
+ {((l.is_sl_price_on_candle_open || l.leg?.is_sl_price_on_candle_open || l.leg?.sl_price_on_candle_open || l.leg?.sl_based_on_candle_open || l.is_target_price_on_candle_open || l.leg?.is_target_price_on_candle_open) && l.entryCandleOpen != null) && (
  <>
  <span className="text-muted-foreground text-[10px] font-mono">|</span>
  <span className="text-amber-600 font-bold text-[10px] font-mono" title="Entry Candle Open Price">C.Open:{Number(l.entryCandleOpen).toFixed(2)}</span>
@@ -4251,6 +4648,20 @@ export const StrategyBuilder = ({ isConnected, onBacktestComplete }) => {
  <span className="text-muted-foreground text-[10px] font-mono">|</span>
  <span className={`text-[10px] font-mono font-black ${Number(l.slTriggerPrice) !== Number(l.initialSlTriggerPrice) ?'text-indigo-600 animate-pulse' :'text-slate-800'}`}>
  Now SL:{Number(l.slTriggerPrice).toFixed(2)}
+ </span>
+ </>
+ )}
+ {l.initialTargetTriggerPrice != null && (
+ <>
+ <span className="text-muted-foreground text-[10px] font-mono">|</span>
+ <span className="text-emerald-600 font-medium text-[10px] font-mono">Init Tgt:{Number(l.initialTargetTriggerPrice).toFixed(2)}</span>
+ </>
+ )}
+ {l.targetTriggerPrice != null && (
+ <>
+ <span className="text-muted-foreground text-[10px] font-mono">|</span>
+ <span className={`text-[10px] font-mono font-black ${Number(l.targetTriggerPrice) !== Number(l.initialTargetTriggerPrice) ? 'text-teal-600 animate-pulse' : 'text-emerald-700'}`}>
+ Now Tgt:{Number(l.targetTriggerPrice).toFixed(2)}
  </span>
  </>
  )}
@@ -4353,15 +4764,22 @@ export const StrategyBuilder = ({ isConnected, onBacktestComplete }) => {
    {l.rtp_met ? `Waiting MTP: ₹${Number(l.mtp || 0).toFixed(2)}` : "Waiting Re-Entry (SL Price Basis)"}
  </span>
  )}
- {l.state ==="WAITING_FOR_RE_HIGH" && (
+ {l.state ==="WAITING_FOR_RETGT_MNTM" && (
+ <span className="px-2 py-0.5 ml-2 bg-emerald-100 text-emerald-700 font-medium rounded text-[10px] font-mono whitespace-nowrap">
+   {l.rtp_met ? `Waiting MTP: ₹${Number(l.mtp || 0).toFixed(2)}` : "Waiting Re-Entry (Target Basis)"}
+ </span>
+ )}
+ {l.state ==="WAITING_FOR_RE_HIGH" && (() => {
+ const reCfg = l.reentryTrigger === 'TARGET' ? (l.leg?.target_reentry || l.leg) : l.leg;
+ return (
  <>
  <span className="px-2 py-0.5 ml-2 bg-emerald-100 text-emerald-700 font-medium rounded text-[10px] font-mono whitespace-nowrap uppercase">
    {l.rtp_met ? `Waiting MTP: ₹${Number(l.committed_mtp || l.mtp || 0).toFixed(2)}` : "Waiting (Peak Basis)"}
  </span>
  <span className="text-muted-foreground text-[10px] font-mono ml-1">|</span>
- <span className="text-indigo-600 font-bold text-[10px] font-mono ml-1 uppercase">Peak:₹{((l.leg?.rehigh_rtp_on_close && l.committed_peak_price != null ? l.committed_peak_price : l.max_peak_price) || 0).toFixed(2)}</span>
+ <span className="text-indigo-600 font-bold text-[10px] font-mono ml-1 uppercase">Peak:₹{((reCfg?.rehigh_rtp_on_close && l.committed_peak_price != null ? l.committed_peak_price : l.max_peak_price) || 0).toFixed(2)}</span>
  <span className="text-muted-foreground text-[10px] font-mono ml-1">|</span>
- <span className="text-orange-600 font-bold text-[10px] font-mono ml-1 uppercase">RTP:₹{((l.leg?.rehigh_rtp_on_close && l.committed_rtp != null ? l.committed_rtp : l.re_high_trigger_price) || 0).toFixed(2)}{l.rtp_met ? " ✓" : ""}</span>
+ <span className="text-orange-600 font-bold text-[10px] font-mono ml-1 uppercase">RTP:₹{((reCfg?.rehigh_rtp_on_close && l.committed_rtp != null ? l.committed_rtp : l.re_high_trigger_price) || 0).toFixed(2)}{l.rtp_met ? " ✓" : ""}</span>
  {l.mtp && (
  <>
  <span className="text-muted-foreground text-[10px] font-mono ml-1">|</span>
@@ -4369,16 +4787,19 @@ export const StrategyBuilder = ({ isConnected, onBacktestComplete }) => {
  </>
  )}
  </>
- )}
- {l.state ==="WAITING_FOR_RE_LOW" && (
+ );
+ })()}
+ {l.state ==="WAITING_FOR_RE_LOW" && (() => {
+ const reCfg = l.reentryTrigger === 'TARGET' ? (l.leg?.target_reentry || l.leg) : l.leg;
+ return (
  <>
  <span className="px-2 py-0.5 ml-2 bg-pink-100 text-pink-700 font-medium rounded text-[10px] font-mono whitespace-nowrap uppercase">
    {l.rtp_met ? `Waiting MTP: ₹${Number(l.committed_mtp || l.mtp || 0).toFixed(2)}` : "Waiting (Low Basis)"}
  </span>
  <span className="text-muted-foreground text-[10px] font-mono ml-1">|</span>
- <span className="text-indigo-600 font-bold text-[10px] font-mono ml-1 uppercase">Low:₹{((l.leg?.relow_rtp_on_close && l.committed_low_price != null ? l.committed_low_price : l.max_low_price) || 0).toFixed(2)}</span>
+ <span className="text-indigo-600 font-bold text-[10px] font-mono ml-1 uppercase">Low:₹{((reCfg?.relow_rtp_on_close && l.committed_low_price != null ? l.committed_low_price : l.max_low_price) || 0).toFixed(2)}</span>
  <span className="text-muted-foreground text-[10px] font-mono ml-1">|</span>
- <span className="text-orange-600 font-bold text-[10px] font-mono ml-1 uppercase">RTP:₹{((l.leg?.relow_rtp_on_close && l.committed_rtp != null ? l.committed_rtp : l.re_low_trigger_price) || 0).toFixed(2)}{l.rtp_met ? " ✓" : ""}</span>
+ <span className="text-orange-600 font-bold text-[10px] font-mono ml-1 uppercase">RTP:₹{((reCfg?.relow_rtp_on_close && l.committed_rtp != null ? l.committed_rtp : l.re_low_trigger_price) || 0).toFixed(2)}{l.rtp_met ? " ✓" : ""}</span>
  {l.mtp && (
  <>
  <span className="text-muted-foreground text-[10px] font-mono ml-1">|</span>
@@ -4386,7 +4807,8 @@ export const StrategyBuilder = ({ isConnected, onBacktestComplete }) => {
  </>
  )}
  </>
- )}
+ );
+ })()}
  {l.state ==="WAITING_FOR_FILL" && (
  <span className="px-2 py-0.5 ml-2 bg-amber-100 text-amber-700 font-medium rounded text-[10px] font-mono uppercase">Waiting For Fill</span>
  )}
@@ -4491,7 +4913,7 @@ export const StrategyBuilder = ({ isConnected, onBacktestComplete }) => {
  {l.isExiting ?"Exiting..." :
  (l.state ==="WAITING_FOR_SIMPLE_MNTM") ?"Cancel Momentum" :
  (l.state ==="WAITING_FOR_RECOST" || l.state ==="WAITING_FOR_MNTM") ?"Cancel Re-Cost" :
- (l.state ==="WAITING_FOR_RE_ASAP" || l.state ==="WAITING_FOR_RESL_MNTM" || l.state ==="WAITING_FOR_RE_HIGH" || l.state ==="WAITING_FOR_RE_LOW" || l.state ==="WAITING_FOR_REENTRY_COND") ?"Cancel Re-Entry" :
+ (l.state ==="WAITING_FOR_RE_ASAP" || l.state ==="WAITING_FOR_RESL_MNTM" || l.state ==="WAITING_FOR_RETGT_MNTM" || l.state ==="WAITING_FOR_RE_HIGH" || l.state ==="WAITING_FOR_RE_LOW" || l.state ==="WAITING_FOR_REENTRY_COND") ?"Cancel Re-Entry" :
  (l.state ==="WAITING_FOR_LAZY") ?"Cancel Lazy Leg" :
 "Square Off"}
  </Button>
@@ -4529,7 +4951,7 @@ export const StrategyBuilder = ({ isConnected, onBacktestComplete }) => {
  <span className="text-black font-bold text-[10px] font-mono">{l.entryTime ||"---"}</span>
  <span className="text-black/30 text-[10px] font-mono">|</span>
  <span className="text-[10px] font-mono text-black">Entry:{(l.entryPrice || 0).toFixed(2)}</span>
- {((l.is_sl_price_on_candle_open || l.leg?.is_sl_price_on_candle_open || l.leg?.sl_price_on_candle_open || l.leg?.sl_based_on_candle_open) && l.entryCandleOpen != null) && (
+ {((l.is_sl_price_on_candle_open || l.leg?.is_sl_price_on_candle_open || l.leg?.sl_price_on_candle_open || l.leg?.sl_based_on_candle_open || l.is_target_price_on_candle_open || l.leg?.is_target_price_on_candle_open) && l.entryCandleOpen != null) && (
  <>
  <span className="text-black/30 text-[10px] font-mono">|</span>
  <span className="text-amber-700 font-bold text-[10px] font-mono" title="Entry Candle Open Price">C.Open:{Number(l.entryCandleOpen).toFixed(2)}</span>
@@ -4551,6 +4973,18 @@ export const StrategyBuilder = ({ isConnected, onBacktestComplete }) => {
  <>
  <span className="text-muted-foreground text-[10px] font-mono">|</span>
  <span className="text-red-600 font-bold text-[10px] font-mono">Exit SL:{Number(l.exitSnapshot?.slTriggerPrice ?? l.slTriggerPrice).toFixed(2)}</span>
+ </>
+ )}
+ {l.initialTargetTriggerPrice != null && (
+ <>
+ <span className="text-muted-foreground text-[10px] font-mono">|</span>
+ <span className="text-emerald-500 font-medium text-[10px] font-mono">Init Tgt:{Number(l.initialTargetTriggerPrice).toFixed(2)}</span>
+ </>
+ )}
+ {(l.exitSnapshot?.targetTriggerPrice != null || l.targetTriggerPrice != null) && (
+ <>
+ <span className="text-muted-foreground text-[10px] font-mono">|</span>
+ <span className="text-emerald-700 font-bold text-[10px] font-mono">Exit Tgt:{Number(l.exitSnapshot?.targetTriggerPrice ?? l.targetTriggerPrice).toFixed(2)}</span>
  </>
  )}
  {(() => {

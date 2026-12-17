@@ -13,9 +13,55 @@
 
 const { getISTTime, getISTExchangeFormat } = require("./strategy.time");
 const { addStrategyLog, activeStrategies, updateStrategyInMemory } = require("./strategy.state");
-const { roundToTick, getLimitOffsetAmt, computeStopLossExitPrices } = require("./strategy.offset");
+const { roundToTick, getLimitOffsetAmt, computeStopLossExitPrices, computeRelativeTriggerPrice, getReentryConfigForTrigger, resolveLegTargetParams } = require("./strategy.offset");
 const { placeOrder, waitForOrderFillPrice, placeStopLossWithRetry, cancelOrder } = require("./strategy.execution");
 const { initReentryConditionsLeg } = require("./strategy.reentry.conditions");
+const { initializeLegTargetSync } = require("./strategy.pnl");
+
+function buildReentryLegBase(leg, config, slHitMinute, triggerSource, slCount, targetCount, overrides = {}) {
+    return {
+        leg: { ...leg.leg },
+        instrument: leg.instrument ? { ...leg.instrument } : null,
+        orderId: null,
+        uniqueOrderId: null,
+        exitOrderId: null,
+        exited: false,
+        exitType: null,
+        isExiting: false,
+        entryPrice: null,
+        currentLtp: leg.currentLtp || null,
+        last_tick_price: leg.currentLtp || null,
+        legIndex: leg.legIndex,
+        reentryTrigger: triggerSource,
+        sl_reentry_count: slCount,
+        target_reentry_count: targetCount,
+        reentry_count: slCount + targetCount,
+        is_initial_leg: false,
+        original_traded_price: 0,
+        base_otp: leg.base_otp || leg.original_traded_price,
+        base_sl_price: leg.base_sl_price,
+        base_target_price: leg.base_target_price,
+        bookedPnlPoints: 0,
+        bookedPnlRupees: 0,
+        currentActivePnlPoints: 0,
+        currentActivePnlRupees: 0,
+        currentActivePnlPercent: 0,
+        pnlPercent: 0,
+        pnlPoints: 0,
+        pnlRupees: 0,
+        slOrderId: null,
+        slUniqueOrderId: null,
+        slTriggerPrice: null,
+        slLimitPrice: null,
+        targetTriggerPrice: null,
+        initialTargetTriggerPrice: null,
+        slHitMinute,
+        exitHitMinute: slHitMinute,
+        exchangeSlProcessed: false,
+        is_virtual_leg: config.is_virtual === true,
+        ...overrides
+    };
+}
 
 /**
  * Handles the complete "Exit" process of a single leg.
@@ -71,6 +117,8 @@ async function handleLegStopOut(leg, exitType, strategy, exchangeFillData = null
     leg.exitSnapshot = {
         slTriggerPrice: leg.slTriggerPrice,
         initialSlTriggerPrice: leg.initialSlTriggerPrice,
+        targetTriggerPrice: leg.targetTriggerPrice,
+        initialTargetTriggerPrice: leg.initialTargetTriggerPrice,
         exitLtp: finalExitLtp,
         exitTime: exitTime,
         peakPrice: leg.peakPrice
@@ -86,77 +134,67 @@ async function handleLegStopOut(leg, exitType, strategy, exchangeFillData = null
     leg.slUniqueOrderId = null;
     leg.slLimitPrice = null;
     leg.slTriggerPrice = null;
+    leg.targetTriggerPrice = null;
     leg.exchangeSlProcessed = true;
 
-    addStrategyLog(strategyId, `Leg stopped out: ${leg.instrument?.symbol || 'Unknown'}. Reason: ${exitType}. PnL: ₹${(leg.pnlRupees || 0).toFixed(2)}`, exitType.includes("ERROR") ? "ERROR" : "INFO");
+    const isTargetExit = exitType === "LEG_TARGET";
+    const triggerSource = isTargetExit ? "TARGET" : "SL";
+    const exitLabel = isTargetExit ? "Leg target hit" : "Leg stopped out";
+    addStrategyLog(strategyId, `${exitLabel}: ${leg.instrument?.symbol || 'Unknown'}. Reason: ${exitType}. PnL: ₹${(leg.pnlRupees || 0).toFixed(2)}`, exitType.includes("ERROR") ? "ERROR" : "INFO");
+
+    const reCfg = getReentryConfigForTrigger(leg.leg, triggerSource);
+    const slCount = leg.sl_reentry_count ?? leg.reentry_count ?? 0;
+    const targetCount = leg.target_reentry_count || 0;
+    const activeCount = isTargetExit ? targetCount : slCount;
 
     /** 
      * LOGIC: RE-ASAP (Re-Entry As Soon As Possible)
-     * If the user wants to jump back into the trade immediately after being kicked out.
      */
-    if (leg.leg.re_asap_enabled && (leg.reentry_count < (leg.leg.re_asap_max_entries || 1))) {
-        addStrategyLog(strategyId, `RE ASAP triggered for ${leg.instrument?.symbol || "leg"}. Re-calculating entry for reentry #${leg.reentry_count + 1}`, "INFO");
+    if (reCfg.re_asap_enabled && (activeCount < (reCfg.re_asap_max_entries || 1))) {
+        const nextSlCount = isTargetExit ? slCount : slCount + 1;
+        const nextTargetCount = isTargetExit ? targetCount + 1 : targetCount;
+        addStrategyLog(strategyId, `RE ASAP (${triggerSource}) triggered for ${leg.instrument?.symbol || "leg"}. Re-calculating entry for reentry #${activeCount + 1}`, "INFO");
 
-        const newLeg = {
-            leg: { ...leg.leg },
-            instrument: null, // We reset this so the system picks the best strike again
+        const newLeg = buildReentryLegBase(leg, config, slHitMinute, triggerSource, nextSlCount, nextTargetCount, {
+            instrument: null, // Re-pick strike
             orderId: `VU-ASAP-${Date.now()}`,
             uniqueOrderId: `VU-ASAP-${Date.now()}`,
-            state: "WAITING_FOR_RE_ASAP", // Special state that tells the engine to enter immediately
-            legIndex: leg.legIndex,
-            exited: false,
-            exitType: null,
-            isExiting: false,
-            entryPrice: null,
+            state: "WAITING_FOR_RE_ASAP",
             currentLtp: null,
             last_tick_price: null,
-            reentry_count: leg.reentry_count + 1,
-            is_initial_leg: false,
-            original_traded_price: 0,
-            base_otp: 0,
-            bookedPnlPoints: 0,
-            bookedPnlRupees: 0,
-            currentActivePnlPoints: 0,
-            currentActivePnlRupees: 0,
-            pnlPercent: 0,
-            pnlPoints: 0,
-            pnlRupees: 0,
-            slOrderId: null,
-            slUniqueOrderId: null,
-            slTriggerPrice: null,
-            slLimitPrice: null,
-            slHitMinute: slHitMinute,
-            exchangeSlProcessed: false,
-            is_virtual_leg: config.is_virtual === true
-        };
+            base_otp: 0
+        });
         strategy.legs.push(newLeg);
         return;
     }
 
     /**
      * LOGIC: RE-ENTRY CONDITIONS (Multiple OR / AND Conditions)
-     * If multiple conditions (or condition block) are defined, evaluate them.
      */
-    const reentryConds = (
-        (Array.isArray(leg.leg?.reentry_conditions) && leg.leg.reentry_conditions.length > 0 ? leg.leg.reentry_conditions : null) ||
-        (Array.isArray(leg.reentry_conditions) && leg.reentry_conditions.length > 0 ? leg.reentry_conditions : null) ||
-        (Array.isArray(config?.legs?.[leg.legIndex]?.reentry_conditions) && config.legs[leg.legIndex].reentry_conditions.length > 0 ? config.legs[leg.legIndex].reentry_conditions : null) ||
-        (Array.isArray(leg.reentry_conditions_state) && leg.reentry_conditions_state.length > 0 ? leg.reentry_conditions_state : null)
-    );
+    const reentryConds = isTargetExit
+        ? (Array.isArray(reCfg.reentry_conditions) && reCfg.reentry_conditions.length > 0 ? reCfg.reentry_conditions : null)
+        : (
+            (Array.isArray(reCfg.reentry_conditions) && reCfg.reentry_conditions.length > 0 ? reCfg.reentry_conditions : null) ||
+            (Array.isArray(leg.reentry_conditions) && leg.reentry_conditions.length > 0 ? leg.reentry_conditions : null) ||
+            (Array.isArray(config?.legs?.[leg.legIndex]?.reentry_conditions) && config.legs[leg.legIndex].reentry_conditions.length > 0 ? config.legs[leg.legIndex].reentry_conditions : null) ||
+            (Array.isArray(leg.reentry_conditions_state) && leg.reentry_conditions_state.length > 0 && leg.reentryTrigger !== "TARGET" ? leg.reentry_conditions_state : null)
+        );
 
     if (Array.isArray(reentryConds) && reentryConds.length > 0) {
-        const maxReentry = leg.leg?.max_reentry !== undefined
-            ? leg.leg.max_reentry
-            : (leg.max_reentry !== undefined
+        const maxReentry = reCfg.max_reentry !== undefined
+            ? reCfg.max_reentry
+            : (!isTargetExit && leg.max_reentry !== undefined
                 ? leg.max_reentry
-                : (config?.legs?.[leg.legIndex]?.max_reentry !== undefined
+                : (!isTargetExit && config?.legs?.[leg.legIndex]?.max_reentry !== undefined
                     ? config.legs[leg.legIndex].max_reentry
                     : (reentryConds[0]?.max_reentry || 1)));
 
-        if (leg.reentry_count < maxReentry) {
+        if (activeCount < maxReentry) {
             if (!leg.leg) leg.leg = {};
-            leg.leg.reentry_conditions = reentryConds;
-            leg.reentry_conditions = reentryConds;
+            if (!isTargetExit) {
+                leg.leg.reentry_conditions = reentryConds;
+                leg.reentry_conditions = reentryConds;
+            }
 
             initReentryConditionsLeg({
                 strategy,
@@ -164,7 +202,12 @@ async function handleLegStopOut(leg, exitType, strategy, exchangeFillData = null
                 config,
                 strategyId,
                 addStrategyLog,
-                slHitMinute
+                slHitMinute,
+                reentryTrigger: triggerSource,
+                reentryCfg: reCfg,
+                reentryConditions: reentryConds,
+                slCount,
+                targetCount
             });
             return;
         }
@@ -172,347 +215,168 @@ async function handleLegStopOut(leg, exitType, strategy, exchangeFillData = null
 
     /** 
      * LOGIC: RE-COST (Re-Entry at Entry Price)
-     * This waits for the market to come back to your original entry price before re-buying/selling.
      */
-    if (leg.leg.recost_enabled && (leg.reentry_count < (leg.leg.max_reentry || 1))) {
+    if (reCfg.recost_enabled && (activeCount < (reCfg.max_reentry || 1))) {
         const otp = leg.base_otp || leg.original_traded_price;
-        const mode = leg.leg.recost_mode || "RECOST_PLUS_PCT";
-        const val = leg.leg.recost_value || 0;
-        let rtp = otp;
-
-        if (mode === "RECOST_PLUS_PCT") rtp = otp + (otp * val / 100);
-        else if (mode === "RECOST_PLUS_PTS") rtp = otp + val;
-        else if (mode === "RECOST_MINUS_PCT") rtp = otp - (otp * val / 100);
-        else if (mode === "RECOST_MINUS_PTS") rtp = otp - val;
-
-        const newRtp = roundToTick(rtp);
+        const newRtp = computeRelativeTriggerPrice(otp, reCfg.recost_mode || "RECOST_PLUS_PCT", reCfg.recost_value || 0);
         const currentLtp = leg.currentLtp || newRtp;
-        const side = leg.leg.side;
+        const finalMtp = reCfg.recost_mntm_enabled
+            ? computeRelativeTriggerPrice(newRtp, reCfg.recost_mntm_mode || "RECOST_PLUS_PCT", reCfg.recost_mntm_value || 0)
+            : null;
 
-        console.log(`[RE-COST] SL Hit for ${leg.instrument?.symbol}. Setting state to WAITING_FOR_MNTM. Target RTP=${newRtp}`);
-        const mntmMode = leg.leg.recost_mntm_mode || "RECOST_PLUS_PCT";
-        const mntmVal = leg.leg.recost_mntm_value || 0;
-        let mntmMtp = newRtp;
+        console.log(`[RE-COST] ${triggerSource} Hit for ${leg.instrument?.symbol}. Setting state to WAITING_FOR_MNTM. Target RTP=${newRtp}`);
 
-        if (leg.leg.recost_mntm_enabled) {
-            if (mntmMode === "RECOST_PLUS_PCT") mntmMtp = newRtp + (newRtp * mntmVal / 100);
-            else if (mntmMode === "RECOST_PLUS_PTS") mntmMtp = newRtp + mntmVal;
-            else if (mntmMode === "RECOST_MINUS_PCT") mntmMtp = newRtp - (newRtp * mntmVal / 100);
-            else if (mntmMode === "RECOST_MINUS_PTS") mntmMtp = newRtp - mntmVal;
-        }
-        const finalMtp = roundToTick(mntmMtp);
-
-        const newLeg = {
-            leg: { ...leg.leg },
-            instrument: { ...leg.instrument },
-            orderId: null,
-            uniqueOrderId: null,
-            exitOrderId: null,
+        const newLeg = buildReentryLegBase(leg, config, slHitMinute, triggerSource, slCount, targetCount, {
             state: "WAITING_FOR_MNTM",
-            legIndex: leg.legIndex,
-            exited: false,
-            exitType: null,
-            isExiting: false,
-            entryPrice: null,
-            currentLtp: currentLtp,
+            currentLtp,
             last_tick_price: currentLtp,
-            reentry_count: leg.reentry_count,
-            is_initial_leg: false,
-            original_traded_price: 0,
             base_otp: otp,
             recost_trigger_price: newRtp,
-            bookedPnlPoints: 0,
-            bookedPnlRupees: 0,
-            currentActivePnlPoints: 0,
-            currentActivePnlRupees: 0,
-            currentActivePnlPercent: 0,
-            pnlPercent: 0,
-            pnlPoints: 0,
-            pnlRupees: 0,
-            slOrderId: null,
-            slUniqueOrderId: null,
-            slTriggerPrice: null,
-            slLimitPrice: null,
             rtp: newRtp,
-            mtp: leg.leg.recost_mntm_enabled ? finalMtp : null,
-            slHitMinute: slHitMinute,
-            exchangeSlProcessed: false,
-            is_virtual_leg: config.is_virtual === true
-        };
+            mtp: finalMtp
+        });
         strategy.legs.push(newLeg);
         return;
     }
 
     /** 
-     * LOGIC: RE-SL (Re-Entry at Stop-Loss Price)
-     * This waits for the market to come back to the price where you were just stopped out.
-     * It's essentially "trying again" at the same price point.
+     * LOGIC: RE-SL / RE-TARGET (Re-Entry at Exit Price)
      */
-    if (leg.leg.resl_enabled && (leg.reentry_count < (leg.leg.max_reentry || 1))) {
+    const levelEnabled = isTargetExit ? reCfg.retgt_enabled : reCfg.resl_enabled;
+    if (levelEnabled && (activeCount < (reCfg.max_reentry || 1))) {
         let newRtp;
         let finalMtp = null;
-        let slPrice;
-        
-        if (leg.base_resl_rtp != null) {
-            // Carry over the initial RTP & MTP for all subsequent re-entries
-            newRtp = leg.base_resl_rtp;
-            finalMtp = leg.base_resl_mtp;
-            slPrice = leg.base_resl_sl_hit;
+        let hitPrice;
+
+        const baseRtpCarry = isTargetExit ? leg.base_retgt_rtp : leg.base_resl_rtp;
+        if (baseRtpCarry != null) {
+            newRtp = baseRtpCarry;
+            finalMtp = isTargetExit ? leg.base_retgt_mtp : leg.base_resl_mtp;
+            hitPrice = isTargetExit ? leg.base_retgt_tgt_hit : leg.base_resl_sl_hit;
         } else {
-            slPrice = leg.currentLtp || leg.exitSnapshot?.exitLtp; // Price where the FIRST SL hit
-            const mode = leg.leg.resl_mode || "RESL_PLUS_PCT";
-            const val = leg.leg.resl_value || 0;
-            let rtp = slPrice;
+            hitPrice = leg.currentLtp || leg.exitSnapshot?.exitLtp;
+            const mode = isTargetExit ? (reCfg.retgt_mode || "RETGT_PLUS_PCT") : (reCfg.resl_mode || "RESL_PLUS_PCT");
+            const val = isTargetExit ? (reCfg.retgt_value || 0) : (reCfg.resl_value || 0);
+            newRtp = computeRelativeTriggerPrice(hitPrice, mode, val);
 
-            // RTP = Re-entry Trigger Price. 
-            if (mode === "RESL_PLUS_PCT") rtp = slPrice + (slPrice * val / 100);
-            else if (mode === "RESL_PLUS_PTS") rtp = slPrice + val;
-            else if (mode === "RESL_MINUS_PCT") rtp = slPrice - (slPrice * val / 100);
-            else if (mode === "RESL_MINUS_PTS") rtp = slPrice - val;
-
-            newRtp = roundToTick(rtp);
-
-            const mntmMode = leg.leg.resl_mntm_mode || "RESL_PLUS_PCT";
-            const mntmVal = leg.leg.resl_mntm_value || 0;
-            let mntmMtp = newRtp;
-            
-            if (leg.leg.resl_mntm_enabled) {
-                // MTP = Momentum Target Price.
-                if (mntmMode === "RESL_PLUS_PCT") mntmMtp = newRtp + (newRtp * mntmVal / 100);
-                else if (mntmMode === "RESL_PLUS_PTS") mntmMtp = newRtp + mntmVal;
-                else if (mntmMode === "RESL_MINUS_PCT") mntmMtp = newRtp - (newRtp * mntmVal / 100);
-                else if (mntmMode === "RESL_MINUS_PTS") mntmMtp = newRtp - mntmVal;
-                finalMtp = roundToTick(mntmMtp);
+            const mntmEnabled = isTargetExit ? reCfg.retgt_mntm_enabled : reCfg.resl_mntm_enabled;
+            if (mntmEnabled) {
+                const mntmMode = isTargetExit ? (reCfg.retgt_mntm_mode || "RETGT_PLUS_PCT") : (reCfg.resl_mntm_mode || "RESL_PLUS_PCT");
+                const mntmVal = isTargetExit ? (reCfg.retgt_mntm_value || 0) : (reCfg.resl_mntm_value || 0);
+                finalMtp = computeRelativeTriggerPrice(newRtp, mntmMode, mntmVal);
             }
         }
 
         const currentLtp = leg.currentLtp || newRtp;
-        const side = leg.leg.side;
+        console.log(`[${isTargetExit ? "RE-TARGET" : "RE-SL"}] ${triggerSource} Hit for ${leg.instrument?.symbol}. Target Price=${newRtp}`);
 
-        console.log(`[RE-SL] SL Hit for ${leg.instrument?.symbol}. Setting state to WAITING_FOR_RESL_MNTM. Target Price=${newRtp}`);
-
-        const newLeg = {
-            leg: { ...leg.leg },
-            instrument: { ...leg.instrument },
-            orderId: null,
-            uniqueOrderId: null,
-            exitOrderId: null,
-            state: "WAITING_FOR_RESL_MNTM", // State: Waiting for SL price to be hit again
-            legIndex: leg.legIndex,
-            exited: false,
-            exitType: null,
-            isExiting: false,
-            entryPrice: null,
-            currentLtp: currentLtp,
+        const newLeg = buildReentryLegBase(leg, config, slHitMinute, triggerSource, slCount, targetCount, {
+            state: isTargetExit ? "WAITING_FOR_RETGT_MNTM" : "WAITING_FOR_RESL_MNTM",
+            currentLtp,
             last_tick_price: currentLtp,
-            reentry_count: leg.reentry_count,
-            is_initial_leg: false,
-            original_traded_price: 0,
-            base_otp: leg.base_otp || leg.original_traded_price, slHitMinute: slHitMinute,
-            base_resl_rtp: newRtp,
-            base_resl_mtp: finalMtp,
-            base_resl_sl_hit: slPrice,
-            resl_trigger_price: newRtp,
-            bookedPnlPoints: 0,
-            bookedPnlRupees: 0,
-            currentActivePnlPoints: 0,
-            currentActivePnlRupees: 0,
-            currentActivePnlPercent: 0,
-            pnlPercent: 0,
-            pnlPoints: 0,
-            pnlRupees: 0,
-            slOrderId: null,
-            slUniqueOrderId: null,
-            slTriggerPrice: null,
-            slLimitPrice: null,
+            ...(isTargetExit
+                ? { base_retgt_rtp: newRtp, base_retgt_mtp: finalMtp, base_retgt_tgt_hit: hitPrice, retgt_trigger_price: newRtp }
+                : { base_resl_rtp: newRtp, base_resl_mtp: finalMtp, base_resl_sl_hit: hitPrice, resl_trigger_price: newRtp }),
             rtp: newRtp,
-            mtp: finalMtp,
-            exchangeSlProcessed: false,
-            is_virtual_leg: config.is_virtual === true
-        };
+            mtp: finalMtp
+        });
         strategy.legs.push(newLeg);
         return;
     }
 
-
     /** 
      * LOGIC: RE-HIGH (Re-Entry at New High)
-     * This waits for the market to make a new "Highest Price" after the SL hit,
-     * and re-enters when the price drops back from that high by a certain amount.
      */
-    if (leg.leg.rehigh_enabled && (leg.reentry_count < (leg.leg.max_reentry || 1))) {
+    if (reCfg.rehigh_enabled && (activeCount < (reCfg.max_reentry || 1))) {
         const peakPrice = leg.currentLtp || leg.original_traded_price;
         const currentLtp = leg.currentLtp || peakPrice;
-
+        const mode = reCfg.rehigh_mode || 'REHIGH_MINUS_PTS';
+        const val = reCfg.rehigh_value || 0;
         let triggerPrice = peakPrice;
-        const mode = leg.leg.rehigh_mode || 'REHIGH_MINUS_PTS';
-        const val = leg.leg.rehigh_value || 0;
-        // We calculate the initial trigger price based on the high reached at the moment of SL hit.
         if (mode === 'REHIGH_MINUS_PCT') triggerPrice = peakPrice - (peakPrice * val / 100);
         else if (mode === 'REHIGH_MINUS_PTS') triggerPrice = peakPrice - val;
         triggerPrice = roundToTick(triggerPrice);
 
-        const rtpOnClose = leg.leg.rehigh_rtp_on_close;
+        const rtpOnClose = reCfg.rehigh_rtp_on_close;
         const committedRtp = rtpOnClose ? triggerPrice : undefined;
 
-        addStrategyLog(strategyId, `[RE-HIGH] SL Hit for ${leg.instrument?.symbol}. PEAK: ₹${peakPrice} | RTP: ₹${triggerPrice}${rtpOnClose ? ' (Committed on SL Hit)' : ''} | MTP: ${leg.leg.rehigh_mntm_enabled ? 'Calculating...' : 'N/A'}`, "INFO");
-        const newLeg = {
-            leg: { ...leg.leg },
-            instrument: { ...leg.instrument },
-            orderId: null,
-            uniqueOrderId: null,
-            exitOrderId: null,
-            state: "WAITING_FOR_RE_HIGH", // State: Tracking for higher peaks and entry bounce
-            legIndex: leg.legIndex,
-            exited: false,
-            exitType: null,
-            isExiting: false,
-            entryPrice: null,
-            currentLtp: currentLtp,
+        addStrategyLog(strategyId, `[RE-HIGH] ${triggerSource} Hit for ${leg.instrument?.symbol}. PEAK: ₹${peakPrice} | RTP: ₹${triggerPrice}${rtpOnClose ? ` (Committed on ${triggerSource} Hit)` : ''} | MTP: ${reCfg.rehigh_mntm_enabled ? 'Calculating...' : 'N/A'}`, "INFO");
+        const newLeg = buildReentryLegBase(leg, config, slHitMinute, triggerSource, slCount, targetCount, {
+            state: "WAITING_FOR_RE_HIGH",
+            currentLtp,
             last_tick_price: currentLtp,
-            reentry_count: leg.reentry_count,
-            is_initial_leg: false,
-            original_traded_price: 0,
-            base_otp: leg.base_otp || leg.original_traded_price, slHitMinute: slHitMinute,
             re_high_trigger_price: triggerPrice,
             max_peak_price: peakPrice,
             live_peak_price: peakPrice,
             committed_peak_price: rtpOnClose ? peakPrice : undefined,
-            final_peak_reached: leg.final_peak_reached || 0, // Carry over if exists
-            bookedPnlPoints: 0,
-            bookedPnlRupees: 0,
-            currentActivePnlPoints: 0,
-            currentActivePnlRupees: 0,
-            currentActivePnlPercent: 0,
-            pnlPercent: 0,
-            pnlPoints: 0,
-            pnlRupees: 0,
-            slOrderId: null,
-            slUniqueOrderId: null,
-            slTriggerPrice: null,
-            slLimitPrice: null,
+            final_peak_reached: leg.final_peak_reached || 0,
             rtp: triggerPrice,
             committed_rtp: committedRtp,
             last_track_minute: null,
             last_commit_minute: null,
             prev_committed_rtp: undefined,
-            mtp: null,
-            exchangeSlProcessed: false,
-            is_virtual_leg: config.is_virtual === true
-        };
+            mtp: null
+        });
         strategy.legs.push(newLeg);
         return;
     }
 
     /** 
      * LOGIC: RE-LOW (Re-Entry at New Low)
-     * The opposite of RE-HIGH. This waits for the market to make a new "Lowest Price" after the SL hit,
-     * and re-enters when the price bounces back up from that low.
      */
-    if (leg.leg.relow_enabled && (leg.reentry_count < (leg.leg.max_reentry || 1))) {
+    if (reCfg.relow_enabled && (activeCount < (reCfg.max_reentry || 1))) {
         const currentLtp = leg.currentLtp || leg.original_traded_price;
         const lowPrice = currentLtp;
-
+        const mode = reCfg.relow_mode || 'RELOW_PLUS_PTS';
+        const val = reCfg.relow_value || 0;
         let triggerPrice = lowPrice;
-        const mode = leg.leg.relow_mode || 'RELOW_PLUS_PTS';
-        const val = leg.leg.relow_value || 0;
-
         if (mode === 'RELOW_PLUS_PCT') triggerPrice = lowPrice + (lowPrice * val / 100);
         else if (mode === 'RELOW_PLUS_PTS') triggerPrice = lowPrice + val;
         else if (mode === 'RELOW_MINUS_PCT') triggerPrice = lowPrice - (lowPrice * val / 100);
         else if (mode === 'RELOW_MINUS_PTS') triggerPrice = lowPrice - val;
         triggerPrice = roundToTick(triggerPrice);
 
-        const rtpOnClose = leg.leg.relow_rtp_on_close;
+        const rtpOnClose = reCfg.relow_rtp_on_close;
         const committedRtp = rtpOnClose ? triggerPrice : undefined;
 
-        addStrategyLog(strategyId, `[RE-LOW] SL Hit for ${leg.instrument?.symbol}. LOW: ₹${lowPrice} | RTP: ₹${triggerPrice}${rtpOnClose ? ' (Committed on SL Hit)' : ''} | MTP: ${leg.leg.relow_mntm_enabled ? 'Calculating...' : 'N/A'}`, "INFO");
-        const newLeg = {
-            leg: { ...leg.leg },
-            instrument: { ...leg.instrument },
-            orderId: null,
-            uniqueOrderId: null,
-            exitOrderId: null,
-            state: "WAITING_FOR_RE_LOW", // State: Tracking for lower lows and entry bounce
-            legIndex: leg.legIndex,
-            exited: false,
-            exitType: null,
-            isExiting: false,
-            entryPrice: null,
-            currentLtp: currentLtp,
+        addStrategyLog(strategyId, `[RE-LOW] ${triggerSource} Hit for ${leg.instrument?.symbol}. LOW: ₹${lowPrice} | RTP: ₹${triggerPrice}${rtpOnClose ? ` (Committed on ${triggerSource} Hit)` : ''} | MTP: ${reCfg.relow_mntm_enabled ? 'Calculating...' : 'N/A'}`, "INFO");
+        const newLeg = buildReentryLegBase(leg, config, slHitMinute, triggerSource, slCount, targetCount, {
+            state: "WAITING_FOR_RE_LOW",
+            currentLtp,
             last_tick_price: currentLtp,
-            reentry_count: leg.reentry_count,
-            is_initial_leg: false,
-            original_traded_price: 0,
-            base_otp: leg.base_otp || leg.original_traded_price, slHitMinute: slHitMinute,
             re_low_trigger_price: triggerPrice,
             max_low_price: lowPrice,
             live_low_price: lowPrice,
             committed_low_price: rtpOnClose ? lowPrice : undefined,
-            final_low_reached: leg.final_low_reached || 0, // Carry over if exists
-            bookedPnlPoints: 0,
-            bookedPnlRupees: 0,
-            currentActivePnlPoints: 0,
-            currentActivePnlRupees: 0,
-            currentActivePnlPercent: 0,
-            pnlPercent: 0,
-            pnlPoints: 0,
-            pnlRupees: 0,
-            slOrderId: null,
-            slUniqueOrderId: null,
-            slTriggerPrice: null,
-            slLimitPrice: null,
+            final_low_reached: leg.final_low_reached || 0,
             rtp: triggerPrice,
             committed_rtp: committedRtp,
             last_track_minute: null,
             last_commit_minute: null,
             prev_committed_rtp: undefined,
-            mtp: null,
-            exchangeSlProcessed: false,
-            is_virtual_leg: config.is_virtual === true
-        };
+            mtp: null
+        });
         strategy.legs.push(newLeg);
         return;
     }
-    if (leg.leg.lazy_leg_enabled && leg.leg.lazy_leg) {
-        addStrategyLog(strategyId, `Lazy Leg triggered after ${leg.instrument?.symbol || "leg"} stop-out. Initializing lazy leg...`, "INFO");
 
-        const newLeg = {
-            leg: { ...leg.leg.lazy_leg },
+    if (reCfg.lazy_leg_enabled && reCfg.lazy_leg) {
+        addStrategyLog(strategyId, `Lazy Leg triggered after ${leg.instrument?.symbol || "leg"} ${isTargetExit ? "target hit" : "stop-out"}. Initializing lazy leg...`, "INFO");
+
+        const newLeg = buildReentryLegBase(leg, config, slHitMinute, triggerSource, 0, 0, {
+            leg: { ...reCfg.lazy_leg },
             instrument: null,
-            orderId: null,
-            uniqueOrderId: null,
             state: "WAITING_FOR_LAZY",
-            legIndex: leg.legIndex,
-            exited: false,
-            exitType: null,
-            isExiting: false,
-            entryPrice: null,
             currentLtp: null,
             last_tick_price: null,
-            reentry_count: 0,
-            is_initial_leg: false,
             is_lazy_leg: true,
-            original_traded_price: 0,
             base_otp: 0,
-            bookedPnlPoints: 0,
-            bookedPnlRupees: 0,
-            currentActivePnlPoints: 0,
-            currentActivePnlRupees: 0,
-            pnlPercent: 0,
-            pnlPoints: 0,
-            pnlRupees: 0,
-            slOrderId: null,
-            slUniqueOrderId: null,
-            slTriggerPrice: null,
-            slLimitPrice: null,
-            slHitMinute: slHitMinute,
-            exchangeSlProcessed: false,
-            is_virtual_leg: config.is_virtual === true
-        };
+            base_sl_price: null,
+            base_target_price: null
+        });
         strategy.legs.push(newLeg);
     } else {
-        console.log(`[RE-COST/LAZY] Leg ${leg.instrument?.symbol} fully stopped out and completed.`);
+        console.log(`[RE-COST/LAZY] Leg ${leg.instrument?.symbol} fully exited (${exitType}) and completed.`);
     }
 }
 
@@ -1080,6 +944,8 @@ async function switchVirtualMode(strategyId, targetVirtual, userId) {
                     leg.exitSnapshot = {
                         slTriggerPrice: leg.slTriggerPrice,
                         initialSlTriggerPrice: leg.initialSlTriggerPrice,
+                        targetTriggerPrice: leg.targetTriggerPrice,
+                        initialTargetTriggerPrice: leg.initialTargetTriggerPrice,
                         exitLtp: exitLtp,
                         exitTime: legExitTime,
                         peakPrice: leg.peakPrice || leg.max_peak_price
@@ -1235,6 +1101,8 @@ async function switchVirtualMode(strategyId, targetVirtual, userId) {
                     leg.exitSnapshot = {
                         slTriggerPrice: leg.slTriggerPrice,
                         initialSlTriggerPrice: leg.initialSlTriggerPrice,
+                        targetTriggerPrice: leg.targetTriggerPrice,
+                        initialTargetTriggerPrice: leg.initialTargetTriggerPrice,
                         exitLtp: reEntryPrice,
                         exitTime: exitTime,
                         peakPrice: leg.peakPrice || leg.max_peak_price
@@ -1250,6 +1118,10 @@ async function switchVirtualMode(strategyId, targetVirtual, userId) {
                         : (leg.leg.sl_value || leg.leg.stop_loss);
 
                     const existingSlTrigger = isSlEnabled ? (leg.slTriggerPrice || leg.initialSlTriggerPrice) : null;
+                    const targetParams = resolveLegTargetParams(leg, config);
+                    const existingTargetTrigger = targetParams.isTargetEnabled
+                        ? (leg.targetTriggerPrice || leg.initialTargetTriggerPrice)
+                        : null;
                     let liveOrderId = null;
                     let liveUniqueOrderId = null;
                     let executionEntryPrice = reEntryPrice;
@@ -1372,6 +1244,8 @@ async function switchVirtualMode(strategyId, targetVirtual, userId) {
                         slTriggerPrice: isSlEnabled ? (slTriggerPrice || existingSlTrigger) : null,
                         initialSlTriggerPrice: isSlEnabled ? (originalLeg.initialSlTriggerPrice || existingSlTrigger || slTriggerPrice) : null,
                         slLimitPrice: slLimitPrice,
+                        targetTriggerPrice: null,
+                        initialTargetTriggerPrice: null,
                         peakPrice: Math.max(executionEntryPrice, originalLeg.peakPrice || 0),
                         max_peak_price: Math.max(executionEntryPrice, originalLeg.max_peak_price || 0),
                         max_low_price: originalLeg.max_low_price ? Math.min(executionEntryPrice, originalLeg.max_low_price) : executionEntryPrice,
@@ -1385,6 +1259,16 @@ async function switchVirtualMode(strategyId, targetVirtual, userId) {
                         pnlPoints: 0,
                         pnlRupees: 0
                     };
+
+                    if (targetParams.isTargetEnabled) {
+                        initializeLegTargetSync(newRunningLeg, config, {
+                            isEntryMinute: true,
+                            overrideTriggerPrice: existingTargetTrigger
+                        });
+                        if (existingTargetTrigger && originalLeg.initialTargetTriggerPrice) {
+                            newRunningLeg.initialTargetTriggerPrice = originalLeg.initialTargetTriggerPrice;
+                        }
+                    }
 
                     newActiveLegsToPush.push(newRunningLeg);
                 } else {

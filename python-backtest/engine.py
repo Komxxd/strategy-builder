@@ -274,6 +274,25 @@ class BacktestEngine:
                 return self.round_to_tick(entry_price * (1 - sl_val / 100) if leg.get('side') == 'BUY' else entry_price * (1 + sl_val / 100))
         return None
 
+    def calculate_target_price(self, leg, entry_price, is_reentry, is_entry_candle=False):
+        is_tgt_enabled = True if (is_reentry and leg.get('reentry_target_enabled')) else bool(leg.get('target_enabled'))
+        active_tgt_type = leg.get('reentry_target_type', 'PERCENTAGE') if (is_reentry and leg.get('reentry_target_enabled')) else leg.get('target_type', 'PERCENTAGE')
+        active_tgt_value = leg.get('reentry_target_value') if (is_reentry and leg.get('reentry_target_enabled')) else leg.get('target_value')
+
+        if is_tgt_enabled and active_tgt_value is not None and float(active_tgt_value) > 0:
+            tgt_val = float(active_tgt_value)
+            if is_entry_candle:
+                if is_reentry and leg.get('reentry_target_multiplier_entry_candle') and leg.get('reentry_target_multiplier_value'):
+                    tgt_val *= float(leg.get('reentry_target_multiplier_value'))
+                elif not is_reentry and leg.get('target_multiplier_entry_candle') and leg.get('target_multiplier_value'):
+                    tgt_val *= float(leg.get('target_multiplier_value'))
+
+            if active_tgt_type == 'POINTS':
+                return self.round_to_tick(entry_price + tgt_val if leg.get('side') == 'BUY' else entry_price - tgt_val)
+            else:
+                return self.round_to_tick(entry_price * (1 + tgt_val / 100) if leg.get('side') == 'BUY' else entry_price * (1 - tgt_val / 100))
+        return None
+
     def calculate_trade_vectorized(self, leg, df, config, is_reentry=False, override_entry_price=None):
         if df.height == 0:
             return None, df, 'NO_DATA'
@@ -590,9 +609,62 @@ class BacktestEngine:
         # This should match the values and outputs of when we have no check marks"
         if tsl_on_close_high or tsl_on_close_low:
             tsl_on_close = False
-        
-        if initial_sl is None:
+
+        tgt_base_price = entry_price
+        is_candle_open_tgt = (leg.get('is_target_price_on_candle_open') or leg.get('target_price_on_candle_open') or leg.get('target_based_on_candle_open') or
+                              self.config.get('is_target_price_on_candle_open') or self.config.get('target_price_on_candle_open') or self.config.get('target_based_on_candle_open'))
+        if is_candle_open_tgt and not is_momentum and not is_reentry:
+            tgt_base_price = df['open'][0]
+
+        initial_tgt_normal = self.calculate_target_price(leg, tgt_base_price, is_reentry, is_entry_candle=False)
+        initial_tgt_entry = self.calculate_target_price(leg, tgt_base_price, is_reentry, is_entry_candle=True)
+
+        if initial_sl is None and initial_tgt_normal is None:
             return self._build_trade_res(entry_time, entry_price, df[-1]['time'][0], df[-1]['close'][0], 'END_OF_DAY', None), df[-1:], 'END_OF_DAY'
+
+        # Precompute per-leg Target hit index if Target is enabled
+        tgt_hit_idx = None
+        if initial_tgt_normal is not None:
+            tgt_series = initial_tgt_normal
+            if initial_tgt_entry != initial_tgt_normal:
+                tgt_series = pl.Series([initial_tgt_entry] + [initial_tgt_normal] * (df.height - 1))
+            tgt_hit_mask = df['high'] >= tgt_series if side == 'BUY' else df['low'] <= tgt_series
+            if tgt_hit_mask.any():
+                tgt_hit_idx = tgt_hit_mask.arg_true()[0]
+
+        def _build_target_exit(sl_price_at_exit=None, full_tsl_series=None):
+            hit_tgt = initial_tgt_entry if tgt_hit_idx == 0 else initial_tgt_normal
+            open_price = df['open'][tgt_hit_idx]
+            exit_price = max(hit_tgt, open_price) if side == 'BUY' else min(hit_tgt, open_price)
+            exit_price = self.round_to_tick(exit_price)
+            sliced_tsl = None
+            if full_tsl_series:
+                exit_t = df['time'][tgt_hit_idx]
+                sliced_tsl = {kt: kv for kt, kv in full_tsl_series.items() if kt <= exit_t}
+            return self._build_trade_res(
+                entry_time, entry_price, df['time'][tgt_hit_idx], exit_price, 'TARGET',
+                sl_price_at_exit, sliced_tsl, initial_sl_entry, initial_sl_normal,
+                initial_tgt=initial_tgt_entry, normal_tgt=initial_tgt_normal, trade_tgt_price=hit_tgt
+            ), df[tgt_hit_idx:], 'TARGET'
+
+        def _target_wins_over_sl(sl_idx):
+            if tgt_hit_idx is None:
+                return False
+            if sl_idx is None or tgt_hit_idx < sl_idx:
+                return True
+            if tgt_hit_idx == sl_idx:
+                hit_tgt = initial_tgt_entry if tgt_hit_idx == 0 else initial_tgt_normal
+                open_p = df['open'][tgt_hit_idx]
+                return (open_p >= hit_tgt) if side == 'BUY' else (open_p <= hit_tgt)
+            return False
+
+        if initial_sl is None:
+            if tgt_hit_idx is not None:
+                return _build_target_exit()
+            return self._build_trade_res(
+                entry_time, entry_price, df[-1]['time'][0], df[-1]['close'][0], 'END_OF_DAY',
+                None, initial_tgt=initial_tgt_entry, normal_tgt=initial_tgt_normal, trade_tgt_price=initial_tgt_normal
+            ), df[-1:], 'END_OF_DAY'
 
         if not tsl_enabled:
             sl_series = initial_sl_normal
@@ -609,19 +681,32 @@ class BacktestEngine:
                 # Set hit_mask to False at index 0
                 if len(hit_mask) > 0:
                     hit_mask = pl.concat([pl.Series([False]), hit_mask.slice(1)])
-                
-            if hit_mask.any():
-                hit_idx = hit_mask.arg_true()[0]
-                hit_sl = initial_sl_entry if hit_idx == 0 else initial_sl_normal
+
+            sl_hit_idx = hit_mask.arg_true()[0] if hit_mask.any() else None
+
+            if _target_wins_over_sl(sl_hit_idx):
+                sl_at_tgt = initial_sl_entry if tgt_hit_idx == 0 else initial_sl_normal
+                return _build_target_exit(sl_price_at_exit=sl_at_tgt)
+
+            if sl_hit_idx is not None:
+                hit_sl = initial_sl_entry if sl_hit_idx == 0 else initial_sl_normal
                 if tsl_on_close:
-                    exit_price = df['close'][hit_idx]
+                    exit_price = df['close'][sl_hit_idx]
                 else:
-                    open_price = df['open'][hit_idx]
+                    open_price = df['open'][sl_hit_idx]
                     exit_price = max(hit_sl, open_price) if side == 'SELL' else min(hit_sl, open_price)
                     exit_price = self.round_to_tick(exit_price)
-                return self._build_trade_res(entry_time, entry_price, df['time'][hit_idx], exit_price, 'SL', hit_sl, initial_sl=initial_sl_entry, normal_sl=initial_sl_normal), df[hit_idx:], 'SL'
+                return self._build_trade_res(
+                    entry_time, entry_price, df['time'][sl_hit_idx], exit_price, 'SL',
+                    hit_sl, initial_sl=initial_sl_entry, normal_sl=initial_sl_normal,
+                    initial_tgt=initial_tgt_entry, normal_tgt=initial_tgt_normal, trade_tgt_price=initial_tgt_normal
+                ), df[sl_hit_idx:], 'SL'
             else:
-                return self._build_trade_res(entry_time, entry_price, df[-1]['time'][0], df[-1]['close'][0], 'END_OF_DAY', initial_sl_normal, initial_sl=initial_sl_entry, normal_sl=initial_sl_normal), df[-1:], 'END_OF_DAY'
+                return self._build_trade_res(
+                    entry_time, entry_price, df[-1]['time'][0], df[-1]['close'][0], 'END_OF_DAY',
+                    initial_sl_normal, initial_sl=initial_sl_entry, normal_sl=initial_sl_normal,
+                    initial_tgt=initial_tgt_entry, normal_tgt=initial_tgt_normal, trade_tgt_price=initial_tgt_normal
+                ), df[-1:], 'END_OF_DAY'
                 
         else:
             tsl_type = (leg.get('reentry_tsl_type') or config.get('reentry_tsl_type', 'PERCENTAGE')) if is_tsl_override else config.get('tsl_type', 'PERCENTAGE')
@@ -682,32 +767,45 @@ class BacktestEngine:
                 if tsl_on_close or self.config.get('no_sl_on_entry_candle'):
                     if len(hit_mask) > 0:
                         hit_mask = pl.concat([pl.Series([False]), hit_mask.slice(1)])
-                
-                if hit_mask.any():
-                    hit_idx = hit_mask.arg_true()[0]
-                    
-                    tsl_vals = dynamic_sl[:hit_idx+1].to_list()
-                    if not tsl_on_close and hit_pre[hit_idx]:
-                        tsl_vals[-1] = pre_trail_sl[hit_idx]
+
+                sl_hit_idx = hit_mask.arg_true()[0] if hit_mask.any() else None
+                full_tsl_series = dict(zip(df['time'].to_list(), dynamic_sl.to_list()))
+
+                if _target_wins_over_sl(sl_hit_idx):
+                    sl_at_tgt = dynamic_sl[tgt_hit_idx]
+                    return _build_target_exit(sl_price_at_exit=sl_at_tgt, full_tsl_series=full_tsl_series)
+
+                if sl_hit_idx is not None:
+                    tsl_vals = dynamic_sl[:sl_hit_idx+1].to_list()
+                    if not tsl_on_close and hit_pre[sl_hit_idx]:
+                        tsl_vals[-1] = pre_trail_sl[sl_hit_idx]
                         
-                    tsl_series = dict(zip(df['time'][:hit_idx+1].to_list(), tsl_vals))
+                    tsl_series = dict(zip(df['time'][:sl_hit_idx+1].to_list(), tsl_vals))
                     
                     if tsl_on_close:
-                        exit_price = df['close'][hit_idx]
+                        exit_price = df['close'][sl_hit_idx]
                     else:
-                        target_sl = pre_trail_sl[hit_idx] if hit_pre[hit_idx] else dynamic_sl[hit_idx]
-                        open_price = df['open'][hit_idx]
+                        target_sl = pre_trail_sl[sl_hit_idx] if hit_pre[sl_hit_idx] else dynamic_sl[sl_hit_idx]
+                        open_price = df['open'][sl_hit_idx]
                         exit_price = max(target_sl, open_price) if side == 'SELL' else min(target_sl, open_price)
                         exit_price = self.round_to_tick(exit_price)
-                        
-                    return self._build_trade_res(entry_time, entry_price, df['time'][hit_idx], exit_price, 'TSL' if not (not tsl_on_close and hit_pre[hit_idx]) else 'SL', exit_price, tsl_series, initial_sl_entry, initial_sl_normal), df[hit_idx:], 'TSL' if not (not tsl_on_close and hit_pre[hit_idx]) else 'SL'
+
+                    sl_reason = 'TSL' if not (not tsl_on_close and hit_pre[sl_hit_idx]) else 'SL'
+                    return self._build_trade_res(
+                        entry_time, entry_price, df['time'][sl_hit_idx], exit_price, sl_reason,
+                        exit_price, tsl_series, initial_sl_entry, initial_sl_normal,
+                        initial_tgt=initial_tgt_entry, normal_tgt=initial_tgt_normal, trade_tgt_price=initial_tgt_normal
+                    ), df[sl_hit_idx:], sl_reason
                 else:
-                    tsl_series = dict(zip(df['time'].to_list(), dynamic_sl.to_list()))
-                    return self._build_trade_res(entry_time, entry_price, df[-1]['time'][0], df[-1]['close'][0], 'END_OF_DAY', dynamic_sl[-1], tsl_series, initial_sl_entry, initial_sl_normal), df[-1:], 'END_OF_DAY'
+                    return self._build_trade_res(
+                        entry_time, entry_price, df[-1]['time'][0], df[-1]['close'][0], 'END_OF_DAY',
+                        dynamic_sl[-1], full_tsl_series, initial_sl_entry, initial_sl_normal,
+                        initial_tgt=initial_tgt_entry, normal_tgt=initial_tgt_normal, trade_tgt_price=initial_tgt_normal
+                    ), df[-1:], 'END_OF_DAY'
             else:
                 return self.calculate_trade_vectorized(leg, df, {**config, 'tsl_enabled': False}, is_reentry)
                 
-    def _build_trade_res(self, entry_time, entry_price, exit_time, exit_price, reason, sl_price, tsl_series=None, initial_sl=None, normal_sl=None, simple_mntm_actions=None):
+    def _build_trade_res(self, entry_time, entry_price, exit_time, exit_price, reason, sl_price, tsl_series=None, initial_sl=None, normal_sl=None, simple_mntm_actions=None, initial_tgt=None, normal_tgt=None, trade_tgt_price=None):
         return {
             'entryTime': entry_time, 'entryPrice': entry_price,
             'exitTime': exit_time, 'exitPrice': exit_price,
@@ -715,6 +813,9 @@ class BacktestEngine:
             'tslSeries': tsl_series or {},
             'initialSlPrice': initial_sl if initial_sl is not None else sl_price,
             'normalSlPrice': normal_sl,
+            'initialTargetPrice': initial_tgt if initial_tgt is not None else trade_tgt_price,
+            'normalTargetPrice': normal_tgt,
+            'tradeTargetPrice': trade_tgt_price,
             'simple_mntm_actions': simple_mntm_actions or getattr(self, '_current_simple_mntm_actions', {}) or {}
         }
 
@@ -743,6 +844,13 @@ class BacktestEngine:
             config['reentry_tsl_on_close'] = leg['reentry_tsl_on_close']
             config['reentry_tsl_on_close_low'] = leg['reentry_tsl_on_close_low']
             config['reentry_tsl_on_close_high'] = leg['reentry_tsl_on_close_high']
+        if 'reentry_target_enabled' in trig_cond:
+            leg['reentry_target_enabled'] = trig_cond.get('reentry_target_enabled', False)
+            config['reentry_target_enabled'] = trig_cond.get('reentry_target_enabled', False)
+            leg['reentry_target_type'] = trig_cond.get('reentry_target_type', 'PERCENTAGE')
+            leg['reentry_target_value'] = trig_cond.get('reentry_target_value', 10)
+            leg['reentry_target_multiplier_entry_candle'] = trig_cond.get('reentry_target_multiplier_entry_candle', False)
+            leg['reentry_target_multiplier_value'] = trig_cond.get('reentry_target_multiplier_value', 2)
 
     def calc_condition_mtp(self, cond, rtp):
         if not cond or not cond.get('mntm_enabled') or rtp is None:
@@ -795,20 +903,75 @@ class BacktestEngine:
             parts.append(f"{prefix}{peak_low}{rtp_str}{mtp_str}{status}")
         return " | ".join(parts)
 
+    def _calc_level_with_mode(self, base_val, mode, val):
+        if base_val is None:
+            return None
+        val = float(val or 0)
+        m = mode or ''
+        out = float(base_val)
+        if 'PLUS_PCT' in m or m == 'PERCENTAGE':
+            out += (out * val / 100.0)
+        elif 'PLUS_PTS' in m or m == 'POINTS':
+            out += val
+        elif 'MINUS_PCT' in m:
+            out -= (out * val / 100.0)
+        elif 'MINUS_PTS' in m:
+            out -= val
+        return self.round_to_tick(out)
+
+    def _get_max_reentry_for_cfg(self, cfg, is_sl_top=False):
+        if not cfg:
+            return 0
+        m = int(cfg.get('no_of_reentry', 0)) if (is_sl_top and cfg.get('reentry_enabled')) else 0
+        if cfg.get('re_asap_enabled'):
+            m = int(cfg.get('re_asap_max_entries', m))
+        if (
+            cfg.get('recost_enabled')
+            or cfg.get('resl_enabled')
+            or cfg.get('retgt_enabled')
+            or cfg.get('rehigh_enabled')
+            or cfg.get('relow_enabled')
+        ):
+            m = max(m, int(cfg.get('max_reentry', 1)))
+        if cfg.get('reentry_conditions') and len(cfg.get('reentry_conditions')) > 0:
+            cond_max = int(
+                cfg.get('max_reentry')
+                if cfg.get('max_reentry') is not None
+                else cfg['reentry_conditions'][0].get('max_reentry', 1)
+            )
+            m = max(m, cond_max)
+        return m
+
+    def _resolve_reentry_profile(self, leg, exit_reason):
+        """Returns (trigger_type, cfg_dict, max_entries, no_reentry_on_exit_candle_flag)."""
+        if exit_reason == 'TARGET':
+            target_cfg = leg.get('target_reentry')
+            if isinstance(target_cfg, dict):
+                cfg = target_cfg
+            elif leg.get('reentry_type') == 'REENTRY_ON_TARGET':
+                # Backward compat for older saved strategies using single reentry_type
+                cfg = leg
+            else:
+                cfg = {}
+            max_m = self._get_max_reentry_for_cfg(cfg, is_sl_top=False)
+            no_candle = bool(cfg.get('no_reentry_on_target_candle', cfg.get('no_reentry_on_sl_candle', False)))
+            return 'TARGET', cfg, max_m, no_candle
+
+        # SL or TSL exit
+        has_new_target_cfg = isinstance(leg.get('target_reentry'), dict)
+        if not has_new_target_cfg and leg.get('reentry_type') == 'REENTRY_ON_TARGET':
+            return 'SL', {}, 0, False
+        max_m = self._get_max_reentry_for_cfg(leg, is_sl_top=True)
+        no_candle = bool(leg.get('no_reentry_on_sl_candle', False))
+        return 'SL', leg, max_m, no_candle
+
     def calculate_leg_trades(self, leg, df, config, index_name, expiry, year, month, date_str, step, index_df, current_strike):
         all_trades = []
-        reentry_count = 0
+        sl_reentry_count = 0
+        target_reentry_count = 0
         leg['simple_mntm_actions'] = {}
         self._current_simple_mntm_actions = {}
-        max_reentry = int(leg.get('no_of_reentry', 0)) if leg.get('reentry_enabled') else 0
-        if leg.get('re_asap_enabled'):
-            max_reentry = int(leg.get('re_asap_max_entries', max_reentry))
-        if leg.get('recost_enabled') or leg.get('resl_enabled') or leg.get('rehigh_enabled') or leg.get('relow_enabled'):
-            max_reentry = max(max_reentry, int(leg.get('max_reentry', 1)))
-        if leg.get('reentry_conditions') and len(leg.get('reentry_conditions')) > 0:
-            cond_max = int(leg.get('max_reentry') if leg.get('max_reentry') is not None else leg.get('reentry_conditions')[0].get('max_reentry', 1))
-            max_reentry = max(max_reentry, cond_max)
-            
+
         is_exhausted = True
         master_leg_df = df
         pending_reentry_method = None
@@ -817,14 +980,22 @@ class BacktestEngine:
         pending_rtp_hit_time = None
         pending_override_entry_price = None
         pending_conditions_str = None
-        
+
         base_resl_rtp = None
         base_resl_mtp = None
         base_resl_sl_hit = None
-        
+        base_retgt_rtp = None
+        base_retgt_mtp = None
+        base_retgt_tgt_hit = None
+        first_sl_hit_price = None
+        first_tgt_hit_price = None
+
         while df.height > 0:
-            trade_info, remaining_df, exit_reason = self.calculate_trade_vectorized(leg, df, config, reentry_count > 0, pending_override_entry_price)
-            
+            total_reentry_count = sl_reentry_count + target_reentry_count
+            trade_info, remaining_df, exit_reason = self.calculate_trade_vectorized(
+                leg, df, config, total_reentry_count > 0, pending_override_entry_price
+            )
+
             if not trade_info: break
             trade_info['strike'] = current_strike
             trade_info['option_type'] = leg.get('option_type')
@@ -843,15 +1014,38 @@ class BacktestEngine:
             pending_override_entry_price = None
             pending_conditions_str = None
             all_trades.append(trade_info)
+
+            if exit_reason in ('SL', 'TSL') and first_sl_hit_price is None:
+                first_sl_hit_price = trade_info['exitPrice']
+            elif exit_reason == 'TARGET' and first_tgt_hit_price is None:
+                first_tgt_hit_price = trade_info['exitPrice']
+
             if exit_reason == 'END_OF_DAY': break
-            if reentry_count >= max_reentry and not leg.get('lazy_leg_enabled'): break
-                
+
+            re_trigger, re_cfg, max_for_trigger, no_exit_candle = self._resolve_reentry_profile(leg, exit_reason)
+            trade_info['reentry_cfg_used'] = re_cfg
+            current_trigger_count = target_reentry_count if re_trigger == 'TARGET' else sl_reentry_count
+
+            if current_trigger_count >= max_for_trigger and not re_cfg.get('lazy_leg_enabled'):
+                break
+
             rtp = None
             wait_dir = 'UP'
-            
-            # LAZY LEG Logic
-            if leg.get('lazy_leg_enabled') and exit_reason == 'SL':
-                lazy_config = leg.get('lazy_leg')
+
+            def _increment_trigger_count():
+                nonlocal sl_reentry_count, target_reentry_count
+                if re_trigger == 'TARGET':
+                    target_reentry_count += 1
+                else:
+                    sl_reentry_count += 1
+
+            # LAZY LEG Logic (works on SL/TSL with top-level lazy_leg or TARGET with target_reentry.lazy_leg)
+            lazy_allowed = (
+                bool(re_cfg.get('lazy_leg_enabled'))
+                and ((re_trigger == 'TARGET' and exit_reason == 'TARGET') or (re_trigger == 'SL' and exit_reason in ('SL', 'TSL')))
+            )
+            if lazy_allowed:
+                lazy_config = re_cfg.get('lazy_leg')
                 if lazy_config:
                     if remaining_df.height > 1:
                         re_entry_time = remaining_df['time'][1]
@@ -1013,8 +1207,14 @@ class BacktestEngine:
                                 if df.height > 0:
                                     pending_reentry_method = 'LAZY'
                                     leg = lazy_config
-                                    reentry_count = 0
-                                    max_reentry = int(leg.get('re_asap_max_entries', 0))
+                                    sl_reentry_count = 0
+                                    target_reentry_count = 0
+                                    base_resl_rtp = None
+                                    base_resl_mtp = None
+                                    base_resl_sl_hit = None
+                                    base_retgt_rtp = None
+                                    base_retgt_mtp = None
+                                    base_retgt_tgt_hit = None
                                     master_leg_df = pl.concat([master_leg_df.filter(pl.col('time') < re_entry_time), df])
                                     continue
                                 else:
@@ -1024,17 +1224,13 @@ class BacktestEngine:
                     is_exhausted = False
                     break
 
-            # Check if reentry_type matches the exit reason for standard reentries!
-            re_type = leg.get('reentry_type', 'REENTRY_ON_SL')
-            if re_type == 'REENTRY_ON_SL' and exit_reason not in ('SL', 'TSL'):
+            if current_trigger_count >= max_for_trigger:
                 break
-            if re_type == 'REENTRY_ON_TARGET' and exit_reason != 'TARGET':
-                break
-            
-            # Re-entry triggers
-            if leg.get('re_asap_enabled'):
+
+            # Re-entry triggers (scoped to resolved SL or Target reentry profile)
+            if re_cfg.get('re_asap_enabled'):
                 pending_reentry_method = 'ASAP'
-                reentry_count += 1
+                _increment_trigger_count()
                 if remaining_df.height > 1:
                     re_entry_time = remaining_df['time'][1]
                     
@@ -1065,10 +1261,10 @@ class BacktestEngine:
                     is_exhausted = False
                     break
                     
-            if leg.get('reentry_conditions') and len(leg.get('reentry_conditions')) > 0:
-                raw_conditions = leg.get('reentry_conditions')[:5]
+            if re_cfg.get('reentry_conditions') and len(re_cfg.get('reentry_conditions')) > 0:
+                raw_conditions = re_cfg.get('reentry_conditions')[:5]
                 search_df = remaining_df
-                if leg.get('no_reentry_on_sl_candle'):
+                if no_exit_candle:
                     search_df = remaining_df[1:] if remaining_df.height > 1 else remaining_df[0:0]
 
                 if search_df.height == 0:
@@ -1076,7 +1272,8 @@ class BacktestEngine:
                     break
 
                 otp = all_trades[0]['entryPrice'] if len(all_trades) > 0 and 'entryPrice' in all_trades[0] else trade_info['entryPrice']
-                sl_hit = all_trades[0].get('exitPrice') if len(all_trades) > 0 and all_trades[0].get('exitPrice') is not None else trade_info['exitPrice']
+                sl_hit = first_sl_hit_price if first_sl_hit_price is not None else trade_info['exitPrice']
+                tgt_hit = first_tgt_hit_price if first_tgt_hit_price is not None else trade_info['exitPrice']
                 exit_price = trade_info['exitPrice']
                 exit_time = trade_info['exitTime']
 
@@ -1095,24 +1292,13 @@ class BacktestEngine:
                 for i, c in enumerate(raw_conditions):
                     c_type = c.get('type', 'RE_COST')
                     if c_type == 'RE_COST':
-                        mode = c.get('recost_mode', 'RECOST_PLUS_PCT')
-                        val = float(c.get('recost_value', 0))
-                        calc_rtp = otp
-                        if mode == 'RECOST_PLUS_PCT': calc_rtp += (calc_rtp * val / 100)
-                        elif mode == 'RECOST_PLUS_PTS': calc_rtp += val
-                        elif mode == 'RECOST_MINUS_PCT': calc_rtp -= (calc_rtp * val / 100)
-                        elif mode == 'RECOST_MINUS_PTS': calc_rtp -= val
-                        c_rtp[i] = self.round_to_tick(calc_rtp)
+                        c_rtp[i] = self._calc_level_with_mode(otp, c.get('recost_mode', 'RECOST_PLUS_PCT'), c.get('recost_value', 0))
                         c_mtp[i] = self.calc_condition_mtp(c, c_rtp[i])
                     elif c_type == 'RE_SL':
-                        mode = c.get('resl_mode', 'RESL_PLUS_PCT')
-                        val = float(c.get('resl_value', 0))
-                        calc_rtp = sl_hit
-                        if mode == 'RESL_PLUS_PCT': calc_rtp += (calc_rtp * val / 100)
-                        elif mode == 'RESL_PLUS_PTS': calc_rtp += val
-                        elif mode == 'RESL_MINUS_PCT': calc_rtp -= (calc_rtp * val / 100)
-                        elif mode == 'RESL_MINUS_PTS': calc_rtp -= val
-                        c_rtp[i] = self.round_to_tick(calc_rtp)
+                        c_rtp[i] = self._calc_level_with_mode(sl_hit, c.get('resl_mode', 'RESL_PLUS_PCT'), c.get('resl_value', 0))
+                        c_mtp[i] = self.calc_condition_mtp(c, c_rtp[i])
+                    elif c_type == 'RE_TARGET':
+                        c_rtp[i] = self._calc_level_with_mode(tgt_hit, c.get('retgt_mode', 'RETGT_PLUS_PCT'), c.get('retgt_value', 0))
                         c_mtp[i] = self.calc_condition_mtp(c, c_rtp[i])
                     elif c_type == 'RE_HIGH':
                         mode = c.get('rehigh_mode', 'REHIGH_MINUS_PTS')
@@ -1202,38 +1388,8 @@ class BacktestEngine:
                             continue
 
                         # 2. Check if RTP is hit on this candle
-                        if c_type == 'RE_COST':
+                        if c_type in ('RE_COST', 'RE_SL', 'RE_TARGET'):
                             rtp = c_rtp[i]
-                            mode = c.get('recost_mode', 'RECOST_PLUS_PCT')
-                            wait_dir = 'DOWN' if exit_price > rtp else 'UP'
-                            hit = False
-                            if is_exit_candle:
-                                if wait_dir == 'DOWN':
-                                    hit = (exit_price >= rtp >= cur_close)
-                                else:
-                                    hit = (exit_price <= rtp <= cur_close)
-                            else:
-                                if wait_dir == 'DOWN':
-                                    if cur_open < rtp:
-                                        hit = (cur_high >= rtp)
-                                    else:
-                                        hit = (prev_tick >= rtp and cur_low <= rtp) or (cur_close <= rtp)
-                                else:
-                                    if cur_open > rtp:
-                                        hit = (cur_low <= rtp)
-                                    else:
-                                        hit = (prev_tick <= rtp and cur_high >= rtp) or (cur_close >= rtp)
-                            if hit:
-                                cond_rtp_met[i] = True
-                                cond_met_rtp[i] = rtp
-                                if not (c.get('mntm_enabled') and c_mtp[i] is not None):
-                                    cond_met[i] = True
-                                    cond_met_idx[i] = k
-                                    cond_met_price[i] = rtp
-
-                        elif c_type == 'RE_SL':
-                            rtp = c_rtp[i]
-                            mode = c.get('resl_mode', 'RESL_PLUS_PCT')
                             wait_dir = 'DOWN' if exit_price > rtp else 'UP'
                             hit = False
                             if is_exit_candle:
@@ -1369,7 +1525,7 @@ class BacktestEngine:
                     trig_type = trig_cond.get('type', 'COND')
                     trig_mtp = c_mtp[trig_idx] if trig_cond.get('mntm_enabled') else None
 
-                    reentry_count += 1
+                    _increment_trigger_count()
                     pending_reentry_method = f"C{trig_idx + 1}: {trig_type}" if num_conds > 1 else f"C1: {trig_type}"
                     pending_rtp = trig_rtp
                     pending_mtp = trig_mtp
@@ -1396,32 +1552,18 @@ class BacktestEngine:
                     is_exhausted = False
                     break
 
-            elif leg.get('recost_enabled'):
-                mode, val = leg.get('recost_mode', 'RECOST_PLUS_PCT'), float(leg.get('recost_value', 0))
-                rtp = trade_info['entryPrice']
-                if mode == 'RECOST_PLUS_PCT': rtp += (rtp * val / 100)
-                elif mode == 'RECOST_PLUS_PTS': rtp += val
-                elif mode == 'RECOST_MINUS_PCT': rtp -= (rtp * val / 100)
-                elif mode == 'RECOST_MINUS_PTS': rtp -= val
-                rtp = self.round_to_tick(rtp)
+            elif re_cfg.get('recost_enabled'):
+                rtp = self._calc_level_with_mode(trade_info['entryPrice'], re_cfg.get('recost_mode', 'RECOST_PLUS_PCT'), re_cfg.get('recost_value', 0))
                 trade_info['next_rtp'] = rtp
-                wait_dir = 'DOWN' if trade_info['tradeSlPrice'] > rtp else 'UP'
-                
-                # Calculate MTP if momentum is enabled
+                wait_dir = 'DOWN' if trade_info['exitPrice'] > rtp else 'UP'
+
                 mtp = None
-                if leg.get('recost_mntm_enabled'):
-                    m_mode = leg.get('recost_mntm_mode', 'RECOST_PLUS_PCT')
-                    m_val = float(leg.get('recost_mntm_value', 0))
-                    mtp = rtp
-                    if m_mode == 'RECOST_PLUS_PCT': mtp += (mtp * m_val / 100)
-                    elif m_mode == 'RECOST_PLUS_PTS': mtp += m_val
-                    elif m_mode == 'RECOST_MINUS_PCT': mtp -= (mtp * m_val / 100)
-                    elif m_mode == 'RECOST_MINUS_PTS': mtp -= m_val
-                    mtp = self.round_to_tick(mtp)
+                if re_cfg.get('recost_mntm_enabled'):
+                    mtp = self._calc_level_with_mode(rtp, re_cfg.get('recost_mntm_mode', 'RECOST_PLUS_PCT'), re_cfg.get('recost_mntm_value', 0))
                     trade_info['next_mtp'] = mtp
-                
-            elif leg.get('resl_enabled'):
-                if reentry_count > 0 and base_resl_rtp is not None:
+
+            elif re_cfg.get('resl_enabled'):
+                if current_trigger_count > 0 and base_resl_rtp is not None:
                     rtp = base_resl_rtp
                     mtp = base_resl_mtp
                     sl_hit = base_resl_sl_hit
@@ -1429,42 +1571,51 @@ class BacktestEngine:
                     trade_info['next_mtp'] = mtp
                     wait_dir = 'DOWN' if trade_info['exitPrice'] > rtp else 'UP'
                 else:
-                    mode, val = leg.get('resl_mode', 'RESL_PLUS_PCT'), float(leg.get('resl_value', 0))
                     sl_hit = trade_info['exitPrice']
-                    rtp = sl_hit
-                    if mode == 'RESL_PLUS_PCT': rtp += (rtp * val / 100)
-                    elif mode == 'RESL_PLUS_PTS': rtp += val
-                    elif mode == 'RESL_MINUS_PCT': rtp -= (rtp * val / 100)
-                    elif mode == 'RESL_MINUS_PTS': rtp -= val
-                    rtp = self.round_to_tick(rtp)
+                    rtp = self._calc_level_with_mode(sl_hit, re_cfg.get('resl_mode', 'RESL_PLUS_PCT'), re_cfg.get('resl_value', 0))
                     trade_info['next_rtp'] = rtp
                     wait_dir = 'DOWN' if sl_hit > rtp else 'UP'
-                    
+
                     mtp = None
-                    if leg.get('resl_mntm_enabled'):
-                        m_mode = leg.get('resl_mntm_mode', 'RESL_PLUS_PCT')
-                        m_val = float(leg.get('resl_mntm_value', 0))
-                        mtp = rtp
-                        if 'PLUS_PCT' in m_mode or m_mode == 'PERCENTAGE': mtp += (mtp * m_val / 100)
-                        elif 'PLUS_PTS' in m_mode or m_mode == 'POINTS': mtp += m_val
-                        elif 'MINUS_PCT' in m_mode: mtp -= (mtp * m_val / 100)
-                        elif 'MINUS_PTS' in m_mode: mtp -= m_val
-                        mtp = self.round_to_tick(mtp)
+                    if re_cfg.get('resl_mntm_enabled'):
+                        mtp = self._calc_level_with_mode(rtp, re_cfg.get('resl_mntm_mode', 'RESL_PLUS_PCT'), re_cfg.get('resl_mntm_value', 0))
                         trade_info['next_mtp'] = mtp
-                    
+
                     base_resl_rtp = rtp
                     base_resl_mtp = mtp
                     base_resl_sl_hit = sl_hit
-                    
-                    
-            elif leg.get('rehigh_enabled'):
+
+            elif re_cfg.get('retgt_enabled'):
+                if current_trigger_count > 0 and base_retgt_rtp is not None:
+                    rtp = base_retgt_rtp
+                    mtp = base_retgt_mtp
+                    tgt_hit = base_retgt_tgt_hit
+                    trade_info['next_rtp'] = rtp
+                    trade_info['next_mtp'] = mtp
+                    wait_dir = 'DOWN' if trade_info['exitPrice'] > rtp else 'UP'
+                else:
+                    tgt_hit = trade_info['exitPrice']
+                    rtp = self._calc_level_with_mode(tgt_hit, re_cfg.get('retgt_mode', 'RETGT_PLUS_PCT'), re_cfg.get('retgt_value', 0))
+                    trade_info['next_rtp'] = rtp
+                    wait_dir = 'DOWN' if tgt_hit > rtp else 'UP'
+
+                    mtp = None
+                    if re_cfg.get('retgt_mntm_enabled'):
+                        mtp = self._calc_level_with_mode(rtp, re_cfg.get('retgt_mntm_mode', 'RETGT_PLUS_PCT'), re_cfg.get('retgt_mntm_value', 0))
+                        trade_info['next_mtp'] = mtp
+
+                    base_retgt_rtp = rtp
+                    base_retgt_mtp = mtp
+                    base_retgt_tgt_hit = tgt_hit
+
+            elif re_cfg.get('rehigh_enabled'):
                 exit_price = trade_info['exitPrice']
-                mode = leg.get('rehigh_mode', 'REHIGH_MINUS_PTS')
-                val = float(leg.get('rehigh_value', 0))
-                
+                mode = re_cfg.get('rehigh_mode', 'REHIGH_MINUS_PTS')
+                val = float(re_cfg.get('rehigh_value', 0))
+
                 # For REHIGH, we need to track the peak from exit onwards
                 search_df = remaining_df
-                if leg.get('no_reentry_on_sl_candle'):
+                if no_exit_candle:
                     search_df = remaining_df[1:] if remaining_df.height > 1 else remaining_df[0:0]
                 
                 if search_df.height > 0:
@@ -1502,9 +1653,9 @@ class BacktestEngine:
                         rtp = check_rtp_series[rtp_idx]
                         
                         mtp = None
-                        if leg.get('rehigh_mntm_enabled'):
-                            m_mode = leg.get('rehigh_mntm_mode', 'REHIGH_PLUS_PCT')
-                            m_val = float(leg.get('rehigh_mntm_value', 0))
+                        if re_cfg.get('rehigh_mntm_enabled'):
+                            m_mode = re_cfg.get('rehigh_mntm_mode', 'REHIGH_PLUS_PCT')
+                            m_val = float(re_cfg.get('rehigh_mntm_value', 0))
                             mtp = rtp
                             if m_mode in ('REHIGH_PLUS_PCT', 'PLUS_PCT', 'PERCENTAGE'): mtp += (mtp * m_val / 100)
                             elif m_mode in ('REHIGH_PLUS_PTS', 'PLUS_PTS', 'POINTS'): mtp += m_val
@@ -1530,7 +1681,7 @@ class BacktestEngine:
                             mtp_mask = mtp_search.select(mtp_cross_expr).to_series()
                             if mtp_mask.any():
                                 mtp_idx = mtp_mask.arg_true()[0]
-                                reentry_count += 1
+                                _increment_trigger_count()
                                 pending_reentry_method = 'REHIGH'
                                 pending_rtp = rtp
                                 pending_mtp = mtp
@@ -1545,7 +1696,7 @@ class BacktestEngine:
                                 continue
                         else:
                             # No MTP, enter at RTP
-                            reentry_count += 1
+                            _increment_trigger_count()
                             pending_reentry_method = 'REHIGH'
                             pending_rtp = rtp
                             trade_info['next_rtp'] = rtp
@@ -1558,13 +1709,13 @@ class BacktestEngine:
                 is_exhausted = False
                 break
                 
-            elif leg.get('relow_enabled'):
+            elif re_cfg.get('relow_enabled'):
                 exit_price = trade_info['exitPrice']
-                mode = leg.get('relow_mode', 'RELOW_PLUS_PTS')
-                val = float(leg.get('relow_value', 0))
+                mode = re_cfg.get('relow_mode', 'RELOW_PLUS_PTS')
+                val = float(re_cfg.get('relow_value', 0))
                 
                 search_df = remaining_df
-                if leg.get('no_reentry_on_sl_candle'):
+                if no_exit_candle:
                     search_df = remaining_df[1:] if remaining_df.height > 1 else remaining_df[0:0]
                 
                 if search_df.height > 0:
@@ -1601,9 +1752,9 @@ class BacktestEngine:
                         rtp = check_rtp_series[rtp_idx]
                         
                         mtp = None
-                        if leg.get('relow_mntm_enabled'):
-                            m_mode = leg.get('relow_mntm_mode', 'RELOW_PLUS_PCT')
-                            m_val = float(leg.get('relow_mntm_value', 0))
+                        if re_cfg.get('relow_mntm_enabled'):
+                            m_mode = re_cfg.get('relow_mntm_mode', 'RELOW_PLUS_PCT')
+                            m_val = float(re_cfg.get('relow_mntm_value', 0))
                             mtp = rtp
                             if m_mode in ('RELOW_PLUS_PCT', 'PLUS_PCT', 'PERCENTAGE'): mtp += (mtp * m_val / 100)
                             elif m_mode in ('RELOW_PLUS_PTS', 'PLUS_PTS', 'POINTS'): mtp += m_val
@@ -1628,7 +1779,7 @@ class BacktestEngine:
                             mtp_mask = mtp_search.select(mtp_cross_expr).to_series()
                             if mtp_mask.any():
                                 mtp_idx = mtp_mask.arg_true()[0]
-                                reentry_count += 1
+                                _increment_trigger_count()
                                 pending_reentry_method = 'RELOW'
                                 pending_rtp = rtp
                                 pending_mtp = mtp
@@ -1642,7 +1793,7 @@ class BacktestEngine:
                                 df = mtp_search[mtp_idx:]
                                 continue
                         else:
-                            reentry_count += 1
+                            _increment_trigger_count()
                             pending_reentry_method = 'RELOW'
                             pending_rtp = rtp
                             trade_info['next_rtp'] = rtp
@@ -1655,10 +1806,10 @@ class BacktestEngine:
                 is_exhausted = False
                 break
                 
-            # If we have RTP (RECOST/RESL), find crossing + MTP
+            # If we have RTP (RECOST/RESL/RETARGET), find crossing + MTP
             if rtp is not None:
-                # We skip the exact SL hit candle if no_reentry_on_sl_candle
-                if leg.get('no_reentry_on_sl_candle'):
+                # We skip the exact exit candle if no_reentry_on_*_candle
+                if no_exit_candle:
                     remaining_df = remaining_df[1:]
                     if remaining_df.height == 0:
                         is_exhausted = False
@@ -1700,8 +1851,8 @@ class BacktestEngine:
                         mtp_mask = mtp_search.select(mtp_cross_expr).to_series()
                         if mtp_mask.any():
                             mtp_cross_idx = mtp_mask.arg_true()[0]
-                            reentry_count += 1
-                            pending_reentry_method = 'RECOST' if leg.get('recost_enabled') else 'RESL'
+                            _increment_trigger_count()
+                            pending_reentry_method = 'RECOST' if re_cfg.get('recost_enabled') else ('RETARGET' if re_cfg.get('retgt_enabled') else 'RESL')
                             pending_rtp = rtp
                             pending_mtp = mtp
                             pending_rtp_hit_time = rtp_hit_time
@@ -1714,8 +1865,8 @@ class BacktestEngine:
                             break
                     else:
                         # No MTP, enter directly at RTP
-                        reentry_count += 1
-                        pending_reentry_method = 'RECOST' if leg.get('recost_enabled') else 'RESL'
+                        _increment_trigger_count()
+                        pending_reentry_method = 'RECOST' if re_cfg.get('recost_enabled') else ('RETARGET' if re_cfg.get('retgt_enabled') else 'RESL')
                         pending_rtp = rtp
                         pending_override_entry_price = rtp
                         df = remaining_df[cross_idx:]
@@ -1791,8 +1942,10 @@ class BacktestEngine:
                         else:
                             prefix = 'Re-Entry'
                         
-                        init_sl_val = trade.get('initialSlPrice') or trade.get('tradeSlPrice', 0)
+                        init_sl_val = trade.get('initialSlPrice') if trade.get('initialSlPrice') is not None else trade.get('tradeSlPrice')
                         sl_str = f" | Init SL: ₹{init_sl_val:.2f}" if init_sl_val else ""
+                        init_tgt_val = trade.get('initialTargetPrice') if trade.get('initialTargetPrice') is not None else trade.get('tradeTargetPrice')
+                        tgt_str = f" | Init Tgt: ₹{init_tgt_val:.2f}" if init_tgt_val else ""
                         # Show RTP/MTP that triggered this re-entry
                         rtp_mtp_str = ""
                         if trade.get('reentry_conditions_str'):
@@ -1802,7 +1955,7 @@ class BacktestEngine:
                                 rtp_mtp_str += f" | RTP: ₹{trade['reentry_rtp']:.2f}"
                             if trade.get('reentry_mtp') is not None:
                                 rtp_mtp_str += f" | MTP: ₹{trade['reentry_mtp']:.2f}"
-                        entry_action = f"{prefix} ({side}): {trade['entryPrice']:.2f}{sl_str}{rtp_mtp_str}"
+                        entry_action = f"{prefix} ({side}): {trade['entryPrice']:.2f}{sl_str}{tgt_str}{rtp_mtp_str}"
                         action = f"{action} | {entry_action}" if action else entry_action
                     
                     if t == trade['exitTime']:
@@ -1820,7 +1973,7 @@ class BacktestEngine:
                     pnl_series.append(locked_pnl + (diff * leg.get('lots', 1)))
                     open_pnl_series.append(locked_pnl + (open_diff * leg.get('lots', 1)))
                     
-                    # Entry-candle SL multiplier: announce when SL reverts to normal on the next candle
+                    # Entry-candle SL/Target multipliers: announce when they revert to normal on the next candle
                     normal_sl = trade.get('normalSlPrice')
                     entry_sl = trade.get('initialSlPrice')
                     if normal_sl is not None and entry_sl is not None and normal_sl != entry_sl:
@@ -1831,6 +1984,14 @@ class BacktestEngine:
                             trade['last_seen_sl'] = normal_sl
                             revert_action = f"SL reverted: ₹{normal_sl:.2f}"
                             action = f"{action} | {revert_action}" if action else revert_action
+
+                    normal_tgt = trade.get('normalTargetPrice')
+                    entry_tgt = trade.get('initialTargetPrice')
+                    if normal_tgt is not None and entry_tgt is not None and normal_tgt != entry_tgt:
+                        if t != trade['entryTime'] and not trade.get('tgt_reverted_logged'):
+                            trade['tgt_reverted_logged'] = True
+                            revert_tgt_action = f"Target reverted: ₹{normal_tgt:.2f}"
+                            action = f"{action} | {revert_tgt_action}" if action else revert_tgt_action
 
                     # Track TSL updates
                     current_sl = trade.get('tslSeries', {}).get(t)
@@ -1860,7 +2021,7 @@ class BacktestEngine:
                             if rtp_series_val is not None:
                                 calc_str += f" | Calc RTP: ₹{rtp_series_val:.2f}"
                             else:
-                                leg_cfg = trade.get('leg_config', leg)
+                                leg_cfg = trade.get('reentry_cfg_used') or trade.get('leg_config', leg)
                                 rmeth = trade.get('reentry_method_triggered')
                                 base_rtp = None
                                 if rmeth == 'REHIGH':
@@ -1902,8 +2063,10 @@ class BacktestEngine:
                             next_side = 'Sell' if leg.get('side') == 'SELL' else 'Buy'
                             reentry_method = next_trade.get('reentry_method')
                             prefix = f'Re-Entry [{reentry_method}]' if reentry_method else 'Re-Entry'
-                            init_sl_val = next_trade.get('initialSlPrice') or next_trade.get('tradeSlPrice', 0)
+                            init_sl_val = next_trade.get('initialSlPrice') if next_trade.get('initialSlPrice') is not None else next_trade.get('tradeSlPrice')
                             sl_str = f" | Init SL: ₹{init_sl_val:.2f}" if init_sl_val else ""
+                            init_tgt_val = next_trade.get('initialTargetPrice') if next_trade.get('initialTargetPrice') is not None else next_trade.get('tradeTargetPrice')
+                            tgt_str = f" | Init Tgt: ₹{init_tgt_val:.2f}" if init_tgt_val else ""
                             rtp_mtp_str = ""
                             if next_trade.get('reentry_conditions_str'):
                                 rtp_mtp_str = f" | {next_trade['reentry_conditions_str']}"
@@ -1912,7 +2075,7 @@ class BacktestEngine:
                                     rtp_mtp_str += f" | RTP: ₹{next_trade['reentry_rtp']:.2f}"
                                 if next_trade.get('reentry_mtp') is not None:
                                     rtp_mtp_str += f" | MTP: ₹{next_trade['reentry_mtp']:.2f}"
-                            entry_action = f"{prefix} ({next_side}): {next_trade['entryPrice']:.2f}{sl_str}{rtp_mtp_str}"
+                            entry_action = f"{prefix} ({next_side}): {next_trade['entryPrice']:.2f}{sl_str}{tgt_str}{rtp_mtp_str}"
                             action = f"{action} | {entry_action}"
                 else:
                     pnl_series.append(locked_pnl)

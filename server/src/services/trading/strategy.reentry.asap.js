@@ -4,6 +4,7 @@ const { calculateMomentumTarget } = require("./strategy.momentum");
 const { getISTTime, getISTExchangeFormat, isWithinSecondsOfExit } = require("./strategy.time");
 const { computeStopLossExitPrices, getLimitOffsetAmt, resolveUniversalOrderParams } = require("./strategy.offset");
 const { placeOrder, resolveReentryOrderFill, isMarginError } = require("./strategy.execution");
+const { initializeLegTargetSync } = require("./strategy.pnl");
 
 async function handleReentryAsap({ leg, config, strategyId, addStrategyLog }) {
     const isVirtual = config?.is_virtual === true || leg.is_virtual_leg === true;
@@ -84,7 +85,8 @@ async function handleReentryAsap({ leg, config, strategyId, addStrategyLog }) {
                 leg.peakPrice = instLtp; 
                 leg.tslReferencePrice = instLtp; 
                 addStrategyLog(strategyId, `[RE-ASAP PAPER] ${targetInstrument.symbol} re-entered at ₹${instLtp}`, "INFO");
-                if (config.variety === "STOPLOSS") {
+                const isSlEnabled = leg.leg.reentry_sl_enabled ? true : leg.leg.sl_enabled !== false;
+                if (config.variety === "STOPLOSS" && isSlEnabled) {
                     const slType = leg.leg.reentry_sl_enabled && leg.leg.reentry_sl_type ? leg.leg.reentry_sl_type : (leg.leg.sl_type || "PERCENTAGE");
                     const slVal = leg.leg.reentry_sl_enabled ? leg.leg.reentry_sl_value : (leg.leg.stop_loss || 0);
                     const prices = computeStopLossExitPrices(leg.entryPrice, leg.leg.side, slType, slVal, getLimitOffsetAmt(leg.entryPrice, config), 'POINTS');
@@ -92,6 +94,7 @@ async function handleReentryAsap({ leg, config, strategyId, addStrategyLog }) {
                     leg.initialSlTriggerPrice = prices?.trigger;
                     leg.slLimitPrice = prices?.limit;
                 }
+                initializeLegTargetSync(leg, config, { isEntryMinute: true });
             } else {
                 const offsetAmt = getLimitOffsetAmt(instLtp, config);
                 const params = resolveUniversalOrderParams({ targetPrice: instLtp, currentLtp: instLtp, side: leg.leg.side, offset: offsetAmt });
@@ -148,7 +151,8 @@ async function handleReentryAsap({ leg, config, strategyId, addStrategyLog }) {
                            leg.state = "ACTIVE";
                            addStrategyLog(strategyId, `[RE-ASAP LIVE] ${leg.instrument.symbol} re-entry #${leg.reentry_count} confirmed at ₹${fillPrice}`, "INFO");
 
-                           if (config.variety === "STOPLOSS") {
+                           const isSlEnabled = leg.leg.reentry_sl_enabled ? true : leg.leg.sl_enabled !== false;
+                           if (config.variety === "STOPLOSS" && isSlEnabled) {
                                const slType = leg.leg.reentry_sl_enabled ? leg.leg.reentry_sl_type : (leg.leg.sl_type || "PERCENTAGE");
                                const slValue = leg.leg.reentry_sl_enabled ? leg.leg.reentry_sl_value : leg.leg.stop_loss;
                                
@@ -172,6 +176,7 @@ async function handleReentryAsap({ leg, config, strategyId, addStrategyLog }) {
                                leg.initialSlTriggerPrice = prices?.trigger;
                                leg.slLimitPrice = prices?.limit;
                            }
+                           initializeLegTargetSync(leg, config, { isEntryMinute: true });
                        }
                    } catch (e) {
                         addStrategyLog(strategyId, `[RE-ASAP LIVE] Fill tracking failed for ${leg.instrument?.symbol}: ${e.message}`, "ERROR");

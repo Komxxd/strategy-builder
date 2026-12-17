@@ -1,6 +1,7 @@
-const { roundToTick, getLimitOffsetAmt, computeStopLossExitPrices } = require("./strategy.offset");
+const { roundToTick, getLimitOffsetAmt, computeStopLossExitPrices, computeRelativeTriggerPrice, getActiveReentryConfig, getReentryConfigForTrigger, incrementLegReentryCount } = require("./strategy.offset");
 const { placeOrder, placeStopLossWithRetry, resolveReentryOrderFill, handleReentryPlacementError } = require("./strategy.execution");
 const { getISTTime, getISTExchangeFormat, isWithinSecondsOfExit } = require("./strategy.time");
+const { initializeLegTargetSync } = require("./strategy.pnl");
 
 /**
  * Calculates the RTP for RE_HIGH or RE_LOW from a tracked peak/low price.
@@ -187,16 +188,30 @@ function initReentryConditionsLeg({
     config,
     strategyId,
     addStrategyLog,
-    slHitMinute
+    slHitMinute,
+    reentryTrigger = "SL",
+    reentryCfg = null,
+    reentryConditions = null,
+    slCount = null,
+    targetCount = null
 }) {
+    const isTargetExit = reentryTrigger === "TARGET";
+    const activeReCfg = reentryCfg || getReentryConfigForTrigger(leg.leg, reentryTrigger);
     const otp = leg.base_otp || leg.original_traded_price || leg.entryPrice;
-    const slPrice = leg.base_sl_price || leg.currentLtp || leg.exitSnapshot?.exitLtp || otp;
-    const currentLtp = leg.currentLtp || slPrice || otp;
+    const exitLtp = leg.currentLtp || leg.exitSnapshot?.exitLtp || otp;
+    const slPrice = isTargetExit ? leg.base_sl_price : (leg.base_sl_price || exitLtp);
+    const targetPrice = isTargetExit ? (leg.base_target_price || exitLtp) : leg.base_target_price;
+    const currentLtp = leg.currentLtp || exitLtp || otp;
+    const effectiveSlCount = slCount !== null ? slCount : (leg.sl_reentry_count ?? leg.reentry_count ?? 0);
+    const effectiveTargetCount = targetCount !== null ? targetCount : (leg.target_reentry_count || 0);
+    const activeCount = isTargetExit ? effectiveTargetCount : effectiveSlCount;
 
     const rawConditions = (
-        (Array.isArray(leg.leg?.reentry_conditions) && leg.leg.reentry_conditions.length > 0 ? leg.leg.reentry_conditions : null) ||
-        (Array.isArray(leg.reentry_conditions) && leg.reentry_conditions.length > 0 ? leg.reentry_conditions : null) ||
-        (Array.isArray(config?.legs?.[leg.legIndex]?.reentry_conditions) && config.legs[leg.legIndex].reentry_conditions.length > 0 ? config.legs[leg.legIndex].reentry_conditions : null) ||
+        (Array.isArray(reentryConditions) && reentryConditions.length > 0 ? reentryConditions : null) ||
+        (Array.isArray(activeReCfg?.reentry_conditions) && activeReCfg.reentry_conditions.length > 0 ? activeReCfg.reentry_conditions : null) ||
+        (!isTargetExit && Array.isArray(leg.leg?.reentry_conditions) && leg.leg.reentry_conditions.length > 0 ? leg.leg.reentry_conditions : null) ||
+        (!isTargetExit && Array.isArray(leg.reentry_conditions) && leg.reentry_conditions.length > 0 ? leg.reentry_conditions : null) ||
+        (!isTargetExit && Array.isArray(config?.legs?.[leg.legIndex]?.reentry_conditions) && config.legs[leg.legIndex].reentry_conditions.length > 0 ? config.legs[leg.legIndex].reentry_conditions : null) ||
         (Array.isArray(leg.reentry_conditions_state) && leg.reentry_conditions_state.length > 0 ? leg.reentry_conditions_state : null) ||
         []
     ).slice(0, 5);
@@ -209,28 +224,16 @@ function initReentryConditionsLeg({
         let lowPrice = null;
 
         if (type === "RE_COST") {
-            const mode = cond.recost_mode || "RECOST_PLUS_PCT";
-            const val = parseFloat(cond.recost_value || 0);
-            let calcRtp = otp;
-            if (mode === "RECOST_PLUS_PCT") calcRtp = otp + (otp * val / 100);
-            else if (mode === "RECOST_PLUS_PTS") calcRtp = otp + val;
-            else if (mode === "RECOST_MINUS_PCT") calcRtp = otp - (otp * val / 100);
-            else if (mode === "RECOST_MINUS_PTS") calcRtp = otp - val;
-            rtp = roundToTick(calcRtp);
+            rtp = computeRelativeTriggerPrice(otp, cond.recost_mode || "RECOST_PLUS_PCT", cond.recost_value || 0);
         } else if (type === "RE_SL") {
-            const mode = cond.resl_mode || "RESL_PLUS_PCT";
-            const val = parseFloat(cond.resl_value || 0);
-            let calcRtp = slPrice;
-            if (mode === "RESL_PLUS_PCT") calcRtp = slPrice + (slPrice * val / 100);
-            else if (mode === "RESL_PLUS_PTS") calcRtp = slPrice + val;
-            else if (mode === "RESL_MINUS_PCT") calcRtp = slPrice - (slPrice * val / 100);
-            else if (mode === "RESL_MINUS_PTS") calcRtp = slPrice - val;
-            rtp = roundToTick(calcRtp);
+            rtp = computeRelativeTriggerPrice(slPrice || exitLtp, cond.resl_mode || "RESL_PLUS_PCT", cond.resl_value || 0);
+        } else if (type === "RE_TARGET") {
+            rtp = computeRelativeTriggerPrice(targetPrice || exitLtp, cond.retgt_mode || "RETGT_PLUS_PCT", cond.retgt_value || 0);
         } else if (type === "RE_HIGH") {
-            peakPrice = slPrice || currentLtp;
+            peakPrice = exitLtp || currentLtp;
             rtp = calcExtremumRtp(peakPrice, true, cond.rehigh_mode || "REHIGH_MINUS_PTS", cond.rehigh_value);
         } else if (type === "RE_LOW") {
-            lowPrice = slPrice || currentLtp;
+            lowPrice = exitLtp || currentLtp;
             rtp = calcExtremumRtp(lowPrice, false, cond.relow_mode || "RELOW_PLUS_PTS", cond.relow_value);
         }
 
@@ -277,12 +280,12 @@ function initReentryConditionsLeg({
 
     addStrategyLog(
         strategyId,
-        `[RE-ENTRY CONDITIONS] SL Hit for ${leg.instrument?.symbol || "leg"}. Setting state to WAITING_FOR_REENTRY_COND (${conditionsState.length} condition(s), reentry #${leg.reentry_count + 1}). Primary RTP: ₹${initialRtp}`,
+        `[RE-ENTRY CONDITIONS] ${reentryTrigger} Hit for ${leg.instrument?.symbol || "leg"}. Setting state to WAITING_FOR_REENTRY_COND (${conditionsState.length} condition(s), reentry #${activeCount + 1}). Primary RTP: ₹${initialRtp}`,
         "INFO"
     );
 
     const newLeg = {
-        leg: { ...leg.leg, reentry_conditions: rawConditions },
+        leg: isTargetExit ? { ...leg.leg } : { ...leg.leg, reentry_conditions: rawConditions },
         instrument: { ...leg.instrument },
         orderId: null,
         uniqueOrderId: null,
@@ -295,14 +298,19 @@ function initReentryConditionsLeg({
         entryPrice: null,
         currentLtp: currentLtp,
         last_tick_price: currentLtp,
-        reentry_count: leg.reentry_count,
+        reentryTrigger,
+        sl_reentry_count: effectiveSlCount,
+        target_reentry_count: effectiveTargetCount,
+        reentry_count: effectiveSlCount + effectiveTargetCount,
         is_initial_leg: false,
         original_traded_price: 0,
         base_otp: otp,
         base_sl_price: slPrice,
+        base_target_price: targetPrice,
         max_peak_price: (conditionsState.find(c => c.type === "RE_HIGH")?.max_peak_price) || null,
         max_low_price: (conditionsState.find(c => c.type === "RE_LOW")?.max_low_price) || null,
         slHitMinute: slHitMinute,
+        exitHitMinute: slHitMinute,
         reentry_conditions_state: conditionsState,
         reentry_conditions: rawConditions,
         rtp: initialRtp,
@@ -319,6 +327,8 @@ function initReentryConditionsLeg({
         slUniqueOrderId: null,
         slTriggerPrice: null,
         slLimitPrice: null,
+        targetTriggerPrice: null,
+        initialTargetTriggerPrice: null,
         exchangeSlProcessed: false,
         is_virtual_leg: config.is_virtual === true
     };
@@ -383,7 +393,11 @@ async function processReentryConditionsTick({
     currentTime
 }) {
     if (leg.state !== "WAITING_FOR_REENTRY_COND") return;
-    if (leg.leg.no_reentry_on_sl_candle && leg.slHitMinute === currentMinute) return;
+    const activeReCfg = getActiveReentryConfig(leg);
+    const blockExitCandle = leg.reentryTrigger === "TARGET"
+        ? !!activeReCfg.no_reentry_on_target_candle
+        : !!(activeReCfg.no_reentry_on_sl_candle ?? leg.leg.no_reentry_on_sl_candle);
+    if (blockExitCandle && leg.slHitMinute === currentMinute) return;
 
     const conditions = leg.reentry_conditions_state;
     if (!Array.isArray(conditions) || conditions.length === 0) return;
@@ -427,9 +441,13 @@ async function processReentryConditionsTick({
             continue;
         }
 
-        if (type === "RE_COST") {
+        if (type === "RE_COST" || type === "RE_SL" || type === "RE_TARGET") {
             const rtp = cond.rtp;
-            const mode = cond.recost_mode || "RECOST_PLUS_PCT";
+            const mode = type === "RE_COST"
+                ? (cond.recost_mode || "RECOST_PLUS_PCT")
+                : type === "RE_TARGET"
+                    ? (cond.retgt_mode || "RETGT_PLUS_PCT")
+                    : (cond.resl_mode || "RESL_PLUS_PCT");
             let triggered = false;
 
             if (isSlCandle) {
@@ -458,7 +476,7 @@ async function processReentryConditionsTick({
                 cond.rtp_met = true;
                 cond.rtp_met_tick = tickPrice;
                 if (cond.mntm_enabled && cond.mtp != null) {
-                    addStrategyLog(strategyId, `[RE-ENTRY CONDITIONS] RE_COST RTP met for ${leg.instrument?.symbol || "leg"} at ₹${tickPrice} (RTP: ₹${rtp}). Monitoring internally for MTP: ₹${cond.mtp}...`, "INFO");
+                    addStrategyLog(strategyId, `[RE-ENTRY CONDITIONS] ${type} RTP met for ${leg.instrument?.symbol || "leg"} at ₹${tickPrice} (RTP: ₹${rtp}). Monitoring internally for MTP: ₹${cond.mtp}...`, "INFO");
                     const targetMtp = cond.mtp;
                     let mtpHit = false;
                     if (targetMtp > rtp) {
@@ -471,64 +489,12 @@ async function processReentryConditionsTick({
                     if (mtpHit) {
                         cond.met = true;
                         cond.metTick = tickPrice;
-                        addStrategyLog(strategyId, `[RE-ENTRY CONDITIONS] RE_COST MTP met on same tick for ${leg.instrument?.symbol || "leg"} at ₹${tickPrice} (MTP: ₹${targetMtp}). Condition satisfied!`, "INFO");
+                        addStrategyLog(strategyId, `[RE-ENTRY CONDITIONS] ${type} MTP met on same tick for ${leg.instrument?.symbol || "leg"} at ₹${tickPrice} (MTP: ₹${targetMtp}). Condition satisfied!`, "INFO");
                     }
                 } else {
                     cond.met = true;
                     cond.metTick = tickPrice;
-                    addStrategyLog(strategyId, `[RE-ENTRY CONDITIONS] RE_COST condition met for ${leg.instrument?.symbol || "leg"} at ₹${tickPrice} (RTP: ₹${rtp})`, "INFO");
-                }
-            }
-        } else if (type === "RE_SL") {
-            const rtp = cond.rtp;
-            const mode = cond.resl_mode || "RESL_PLUS_PCT";
-            let triggered = false;
-
-            if (isSlCandle) {
-                if (mode.includes("PLUS")) {
-                    if (prevTick <= rtp && tickPrice >= rtp) triggered = true;
-                } else {
-                    if (prevTick >= rtp && tickPrice <= rtp) triggered = true;
-                }
-            } else {
-                if (mode.includes("PLUS")) {
-                    if (candleOpen > rtp) {
-                        if (tickPrice <= rtp) triggered = true;
-                    } else {
-                        if (prevTick <= rtp && tickPrice >= rtp) triggered = true;
-                    }
-                } else {
-                    if (candleOpen < rtp) {
-                        if (tickPrice >= rtp) triggered = true;
-                    } else {
-                        if (prevTick >= rtp && tickPrice <= rtp) triggered = true;
-                    }
-                }
-            }
-
-            if (triggered) {
-                cond.rtp_met = true;
-                cond.rtp_met_tick = tickPrice;
-                if (cond.mntm_enabled && cond.mtp != null) {
-                    addStrategyLog(strategyId, `[RE-ENTRY CONDITIONS] RE_SL RTP met for ${leg.instrument?.symbol || "leg"} at ₹${tickPrice} (RTP: ₹${rtp}). Monitoring internally for MTP: ₹${cond.mtp}...`, "INFO");
-                    const targetMtp = cond.mtp;
-                    let mtpHit = false;
-                    if (targetMtp > rtp) {
-                        if (tickPrice >= targetMtp) mtpHit = true;
-                    } else if (targetMtp < rtp) {
-                        if (tickPrice <= targetMtp) mtpHit = true;
-                    } else {
-                        mtpHit = true;
-                    }
-                    if (mtpHit) {
-                        cond.met = true;
-                        cond.metTick = tickPrice;
-                        addStrategyLog(strategyId, `[RE-ENTRY CONDITIONS] RE_SL MTP met on same tick for ${leg.instrument?.symbol || "leg"} at ₹${tickPrice} (MTP: ₹${targetMtp}). Condition satisfied!`, "INFO");
-                    }
-                } else {
-                    cond.met = true;
-                    cond.metTick = tickPrice;
-                    addStrategyLog(strategyId, `[RE-ENTRY CONDITIONS] RE_SL condition met for ${leg.instrument?.symbol || "leg"} at ₹${tickPrice} (RTP: ₹${rtp})`, "INFO");
+                    addStrategyLog(strategyId, `[RE-ENTRY CONDITIONS] ${type} condition met for ${leg.instrument?.symbol || "leg"} at ₹${tickPrice} (RTP: ₹${rtp})`, "INFO");
                 }
             }
         } else if (type === "RE_HIGH" || type === "RE_LOW") {
@@ -634,7 +600,7 @@ async function handleReentryConditionsTrigger({
         return;
     }
 
-    leg.reentry_count = (leg.reentry_count || 0) + 1;
+    incrementLegReentryCount(leg);
     const rtp = triggeringCondition.rtp || currentTick;
     let targetPrice = triggeringCondition.mntm_enabled ? (triggeringCondition.mtp || rtp) : rtp;
 
@@ -752,7 +718,7 @@ async function handleReentryConditionsTrigger({
                     leg.state = "ACTIVE";
                     leg.triggering_condition = leg.triggering_condition || triggeringCondition;
                     leg.triggering_group = leg.triggering_group || triggeringGroup;
-                    if (leg.leg && !leg.leg.reentry_conditions && leg.reentry_conditions) {
+                    if (leg.leg && !leg.leg.reentry_conditions && leg.reentry_conditions && leg.reentryTrigger !== "TARGET") {
                         leg.leg.reentry_conditions = leg.reentry_conditions;
                     }
                     addStrategyLog(strategyId, `[RE-ENTRY CONDITIONS] Re-entry filled for ${leg.instrument?.symbol} at ₹${leg.entryPrice}.`, "INFO");
@@ -790,6 +756,20 @@ async function handleReentryConditionsTrigger({
                             leg.leg.reentry_tsl_on_close = false;
                             leg.leg.reentry_tsl_on_close_low = false;
                             leg.leg.reentry_tsl_on_close_high = false;
+                        }
+
+                        if (cond.reentry_target_enabled) {
+                            leg.leg.reentry_target_enabled = true;
+                            leg.leg.reentry_target_type = cond.reentry_target_type || "PERCENTAGE";
+                            leg.leg.reentry_target_value = parseFloat(cond.reentry_target_value || 0);
+                            leg.leg.reentry_target_multiplier_entry_candle = !!cond.reentry_target_multiplier_entry_candle;
+                            leg.leg.reentry_target_multiplier_value = cond.reentry_target_multiplier_value;
+                        } else {
+                            leg.leg.reentry_target_enabled = false;
+                            leg.leg.reentry_target_type = null;
+                            leg.leg.reentry_target_value = null;
+                            leg.leg.reentry_target_multiplier_entry_candle = false;
+                            leg.leg.reentry_target_multiplier_value = null;
                         }
                     }
 
@@ -838,6 +818,7 @@ async function handleReentryConditionsTrigger({
                         leg.slLimitPrice = prices?.limit;
                         leg.exchangeSlProcessed = false;
                     }
+                    initializeLegTargetSync(leg, config, { isEntryMinute: true });
                 }
             } catch (e) {
                 console.error("[RE-ENTRY CONDITIONS] Fill monitoring failed:", e.message);

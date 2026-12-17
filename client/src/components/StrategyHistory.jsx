@@ -281,6 +281,18 @@ export const StrategyHistory = () => {
  <span className="text-black font-bold">Final SL</span>
  <span className="font-mono font-bold text-red-600 ml-2">₹{Number(leg.exitSnapshot?.slTriggerPrice || leg.slTriggerPrice || 0).toFixed(2)}</span>
  </div>
+ {(leg.initialTargetTriggerPrice != null || leg.exitSnapshot?.targetTriggerPrice != null || leg.targetTriggerPrice != null) && (
+ <>
+ <div className="flex justify-between items-center text-[9px]">
+ <span className="text-black font-bold">Init Tgt</span>
+ <span className="font-mono font-bold text-emerald-600 ml-2">₹{Number(leg.initialTargetTriggerPrice || 0).toFixed(2)}</span>
+ </div>
+ <div className="flex justify-between items-center text-[9px]">
+ <span className="text-black font-bold">Final Tgt</span>
+ <span className="font-mono font-bold text-emerald-700 ml-2">₹{Number(leg.exitSnapshot?.targetTriggerPrice ?? leg.targetTriggerPrice ?? 0).toFixed(2)}</span>
+ </div>
+ </>
+ )}
  </div>
 
 

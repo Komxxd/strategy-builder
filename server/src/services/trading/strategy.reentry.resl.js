@@ -1,35 +1,32 @@
-const { roundToTick, getLimitOffsetAmt, computeStopLossExitPrices } = require("./strategy.offset");
+const { roundToTick, getLimitOffsetAmt, computeStopLossExitPrices, computeRelativeTriggerPrice, getActiveReentryConfig, incrementLegReentryCount } = require("./strategy.offset");
 const { placeOrder, placeStopLossWithRetry, resolveReentryOrderFill, handleReentryPlacementError } = require("./strategy.execution");
 const { getISTTime, getISTExchangeFormat, isWithinSecondsOfExit } = require("./strategy.time");
+const { initializeLegTargetSync } = require("./strategy.pnl");
 
-async function handleReentryReSL({ leg, config, strategyId, addStrategyLog, currentTick }) {
+async function handleReentryLevelBasis({ leg, config, strategyId, addStrategyLog, currentTick, isTarget = false }) {
     const isVirtual = config?.is_virtual === true || leg.is_virtual_leg === true;
     const isPaperTrading = config?.is_paper_trading === true || isVirtual;
+    const tag = isTarget ? "RE-TARGET" : "RE-SL";
+    const reCfg = getActiveReentryConfig(leg);
     
     if (config?.exit_time && isWithinSecondsOfExit(getISTTime(), config.exit_time, 5)) {
-        addStrategyLog(strategyId, `Skipping Re-SL re-entry: within 5s of exit time (${config.exit_time})`, "INFO");
+        addStrategyLog(strategyId, `Skipping ${isTarget ? "Re-Target" : "Re-SL"} re-entry: within 5s of exit time (${config.exit_time})`, "INFO");
         return;
     }
-    const rtp = leg.resl_trigger_price;
-    addStrategyLog(strategyId, `Re-Entry (SL Hit Basis) for ${leg.instrument.symbol}: Price ₹${currentTick} crossed Target ₹${rtp}. Re-entering...`, "INFO");
-    leg.reentry_count = (leg.reentry_count || 0) + 1;
+    const rtp = isTarget ? leg.retgt_trigger_price : leg.resl_trigger_price;
+    addStrategyLog(strategyId, `Re-Entry (${isTarget ? "Target" : "SL"} Hit Basis) for ${leg.instrument.symbol}: Price ₹${currentTick} crossed Target ₹${rtp}. Re-entering...`, "INFO");
+    incrementLegReentryCount(leg);
     let targetPrice = rtp;
 
-    if (leg.leg.resl_mntm_enabled) {
-        console.log(`[RE-SL] Condition met for ${leg.instrument.symbol} at ${currentTick}! Target Price (${rtp}) Reached. Calculating MTP...`);
-        const mntmMode = leg.leg.resl_mntm_mode || "RESL_PLUS_PCT";
-        const mntmVal = parseFloat(leg.leg.resl_mntm_value || 0);
-        let mtp = rtp;
-
-        if (mntmMode === "RESL_PLUS_PCT" || mntmMode === "PLUS_PCT" || mntmMode === "PERCENTAGE") mtp = rtp + (rtp * mntmVal / 100);
-        else if (mntmMode === "RESL_PLUS_PTS" || mntmMode === "PLUS_PTS" || mntmMode === "POINTS") mtp = rtp + mntmVal;
-        else if (mntmMode === "RESL_MINUS_PCT" || mntmMode === "MINUS_PCT") mtp = rtp - (rtp * mntmVal / 100);
-        else if (mntmMode === "RESL_MINUS_PTS" || mntmMode === "MINUS_PTS") mtp = rtp - mntmVal;
-
-        targetPrice = roundToTick(mtp);
+    const mntmEnabled = isTarget ? reCfg.retgt_mntm_enabled : reCfg.resl_mntm_enabled;
+    if (mntmEnabled) {
+        console.log(`[${tag}] Condition met for ${leg.instrument.symbol} at ${currentTick}! Target Price (${rtp}) Reached. Calculating MTP...`);
+        const mntmMode = isTarget ? (reCfg.retgt_mntm_mode || "RETGT_PLUS_PCT") : (reCfg.resl_mntm_mode || "RESL_PLUS_PCT");
+        const mntmVal = parseFloat((isTarget ? reCfg.retgt_mntm_value : reCfg.resl_mntm_value) || 0);
+        targetPrice = computeRelativeTriggerPrice(rtp, mntmMode, mntmVal);
         leg.mtp = targetPrice;
     } else {
-        console.log(`[RE-SL] Condition met for ${leg.instrument.symbol} at ${currentTick}! Target Price (${rtp}) Reached. Placing order...`);
+        console.log(`[${tag}] Condition met for ${leg.instrument.symbol} at ${currentTick}! Target Price (${rtp}) Reached. Placing order...`);
         leg.mtp = null;
     }
 
@@ -52,7 +49,7 @@ async function handleReentryReSL({ leg, config, strategyId, addStrategyLog, curr
 
     try {
 
-        console.log(`[RE-SL] Firing Order for ${leg.instrument.symbol}. Target=${targetPrice}, LTP=${currentTick}, Var/Type=${variety}/${ordertype}`);
+        console.log(`[${tag}] Firing Order for ${leg.instrument.symbol}. Target=${targetPrice}, LTP=${currentTick}, Var/Type=${variety}/${ordertype}`);
         let reEntryOrder = await placeOrder(
             {
                 ...config,
@@ -68,7 +65,7 @@ async function handleReentryReSL({ leg, config, strategyId, addStrategyLog, curr
         );
         
         if (!reEntryOrder.uniqueorderid) {
-            addStrategyLog(strategyId, `[ERROR] Angel One API returned a partial response (missing Unique Order ID) for ${leg.instrument.symbol}. Retrying Re-SL entry...`, "ERROR");
+            addStrategyLog(strategyId, `[ERROR] Angel One API returned a partial response (missing Unique Order ID) for ${leg.instrument.symbol}. Retrying ${tag} entry...`, "ERROR");
             reEntryOrder = await placeOrder(
                 {
                     ...config,
@@ -88,7 +85,7 @@ async function handleReentryReSL({ leg, config, strategyId, addStrategyLog, curr
         leg.uniqueOrderId = reEntryOrder.uniqueorderid;
         
         leg.state = "WAITING_FOR_FILL";
-        addStrategyLog(strategyId, `[RE-SL] Resting Limit placed for ${leg.instrument?.symbol} at ₹${finalPriceStr}.`, "INFO");
+        addStrategyLog(strategyId, `[${tag}] Resting Limit placed for ${leg.instrument?.symbol} at ₹${finalPriceStr}.`, "INFO");
 
         if (leg.uniqueOrderId) {
             addStrategyLog(strategyId, `[Success] Angel one API returned a full response for ${leg.instrument.symbol}.`, "INFO");
@@ -116,7 +113,7 @@ async function handleReentryReSL({ leg, config, strategyId, addStrategyLog, curr
                     isReentryChase: true,
                     timeoutMs: 28800000,
                     pollMs: 1000,
-                    logPrefix: "[RE-SL]"
+                    logPrefix: `[${tag}]`
                 });
                 if (halted) return;
 
@@ -128,7 +125,7 @@ async function handleReentryReSL({ leg, config, strategyId, addStrategyLog, curr
                     leg.peakPrice = leg.entryPrice;
                     leg.tslReferencePrice = leg.entryPrice;
                     leg.state = "ACTIVE";
-                    addStrategyLog(strategyId, `[RE-SL] Re-entry filled for ${leg.instrument.symbol} at ₹${leg.entryPrice}.`, "INFO");
+                    addStrategyLog(strategyId, `[${tag}] Re-entry filled for ${leg.instrument.symbol} at ₹${leg.entryPrice}.`, "INFO");
 
                     // Redeploy exchange SL if needed
                     const isSlEnabled = leg.leg.reentry_sl_enabled ? true : leg.leg.sl_enabled !== false;
@@ -161,16 +158,17 @@ async function handleReentryReSL({ leg, config, strategyId, addStrategyLog, curr
                             leg.slOrderId = slOrder.orderid;
                             leg.slUniqueOrderId = slOrder.uniqueorderid;
                         } else if (!slOrder?.deferred) {
-                            addStrategyLog(strategyId, `[FALLBACK] Initializing virtual SL monitoring for ${leg.instrument.symbol} (RE-SL Entry).`, "WARNING");
+                            addStrategyLog(strategyId, `[FALLBACK] Initializing virtual SL monitoring for ${leg.instrument.symbol} (${tag} Entry).`, "WARNING");
                         }
                         leg.slTriggerPrice = prices?.trigger;
                         leg.initialSlTriggerPrice = prices?.trigger;
                         leg.slLimitPrice = prices?.limit;
                         leg.exchangeSlProcessed = false;
                     }
+                    initializeLegTargetSync(leg, config, { isEntryMinute: true });
                 }
             } catch (e) {
-                console.error("[RE-SL] Fill monitoring failed:", e.message);
+                console.error(`[${tag}] Fill monitoring failed:`, e.message);
             }
         }, 0);
     } catch (err) {
@@ -180,11 +178,20 @@ async function handleReentryReSL({ leg, config, strategyId, addStrategyLog, curr
             leg,
             targetPrice,
             side,
-            logPrefix: "[RE-SL]"
+            logPrefix: `[${tag}]`
         });
     }
 }
 
+async function handleReentryReSL(params) {
+    return handleReentryLevelBasis({ ...params, isTarget: false });
+}
+
+async function handleReentryReTarget(params) {
+    return handleReentryLevelBasis({ ...params, isTarget: true });
+}
+
 module.exports = {
-    handleReentryReSL
+    handleReentryReSL,
+    handleReentryReTarget
 };

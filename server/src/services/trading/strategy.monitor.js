@@ -17,19 +17,96 @@ const { getAuthorizedInstance } = require("../../config/smartapi");
 const { handleReentryAsap } = require("./strategy.reentry.asap");
 const { handleLazyLeg } = require("./strategy.reentry.lazy");
 const { handleReentryCost } = require("./strategy.reentry.cost");
-const { handleReentryReSL } = require("./strategy.reentry.resl");
+const { handleReentryReSL, handleReentryReTarget } = require("./strategy.reentry.resl");
 const { handleReentryHigh, modifyReentryOrder } = require("./strategy.reentry.high");
 const { handleReentryLow, modifyReentryLowOrder } = require("./strategy.reentry.low");
 const { processReentryConditionsTick, updateExtremumTracker } = require("./strategy.reentry.conditions");
 const { checkMomentumHit } = require("./strategy.momentum");
 const { getISTTime, getISTExchangeFormat, getBrokerFillTime } = require("./strategy.time");
-const { roundToTick, computeStopLossExitPrices, getLimitOffsetAmt } = require("./strategy.offset");
+const { roundToTick, computeStopLossExitPrices, computeTargetTriggerPrice, computeRelativeTriggerPrice, resolveLegTargetParams, getActiveReentryConfig, getLimitOffsetAmt } = require("./strategy.offset");
 const { placeOrder, chaseOrderFill, placeStopLossExitOrder, cancelOrder, modifyOrderLocallyOrViaWorker, waitForOrderFillPrice, placeStopLossWithRetry, resolveReentryOrderFill, handleReentryPlacementError, isMarginError } = require("./strategy.execution");
 const { placeExitOrder } = require("./strategy.execution");
 const { checkOrderFillOnce } = require("./strategy.chase");
 const marketSocketService = require("../marketSocket.service");
 const { handleLegStopOut, pauseStrategy, squareOffAndStopOnMarginError, checkAndCleanPendingOrdersBeforeExit } = require("./strategy.lifecycle");
-const { computeStrategyTradedValues, checkOverallPnlLimits, evaluateLegLimits } = require("./strategy.pnl");
+const { computeStrategyTradedValues, checkOverallPnlLimits, evaluateLegLimits, initializeLegTargetSync } = require("./strategy.pnl");
+
+async function processLevelReentryTick({
+    leg,
+    config,
+    strategyId,
+    addStrategyLog,
+    currentMinute,
+    isReentryBlockedThisMinute,
+    rtp,
+    mode,
+    mntmEnabled,
+    mntmMode,
+    mntmVal,
+    tag,
+    onTrigger
+}) {
+    if (isReentryBlockedThisMinute) {
+        leg.last_tick_price = leg.currentLtp;
+        return;
+    }
+
+    const isExitCandle = (leg.slHitMinute === currentMinute);
+    const currentTick = leg.currentLtp;
+    const prevTick = leg.last_tick_price;
+    const candleOpen = leg.candleOpen ?? currentTick;
+    let triggerReEntry = false;
+
+    if (isExitCandle) {
+        if (mode.includes("PLUS")) {
+            if (prevTick <= rtp && currentTick >= rtp) triggerReEntry = true;
+        } else {
+            if (prevTick >= rtp && currentTick <= rtp) triggerReEntry = true;
+        }
+    } else {
+        if (mode.includes("PLUS")) {
+            if (candleOpen > rtp) {
+                if (currentTick <= rtp) triggerReEntry = true;
+            } else {
+                if (prevTick <= rtp && currentTick >= rtp) triggerReEntry = true;
+            }
+        } else {
+            if (candleOpen < rtp) {
+                if (currentTick >= rtp) triggerReEntry = true;
+            } else {
+                if (prevTick >= rtp && currentTick <= rtp) triggerReEntry = true;
+            }
+        }
+    }
+
+    if (triggerReEntry) {
+        if (mntmEnabled) {
+            if (!leg.rtp_met) {
+                leg.rtp_met = true;
+                leg.mtp = computeRelativeTriggerPrice(rtp, mntmMode, parseFloat(mntmVal || 0));
+                addStrategyLog(strategyId, `[${tag} MNTM] RTP ₹${rtp} reached for ${leg.instrument?.symbol}. Monitoring internally for MTP ₹${leg.mtp}...`, "INFO");
+            }
+        } else {
+            await onTrigger(currentTick);
+        }
+    }
+
+    if (mntmEnabled && leg.rtp_met) {
+        const targetMtp = leg.mtp;
+        let mtpHit = false;
+        if (targetMtp > rtp) {
+            if ((prevTick !== null && prevTick <= targetMtp && currentTick >= targetMtp) || currentTick >= targetMtp) mtpHit = true;
+        } else if (targetMtp < rtp) {
+            if ((prevTick !== null && prevTick >= targetMtp && currentTick <= targetMtp) || currentTick <= targetMtp) mtpHit = true;
+        } else {
+            mtpHit = true;
+        }
+        if (mtpHit) {
+            addStrategyLog(strategyId, `[${tag} MNTM] MTP ₹${targetMtp} reached for ${leg.instrument?.symbol}. Placing LIMIT order...`, "INFO");
+            await onTrigger(currentTick);
+        }
+    }
+}
 
 /**
  * Helper to fetch order status from Angel One with two-tier fallback:
@@ -83,7 +160,7 @@ async function monitorStrategyLoop(strategyId, strategy) {
 
     try {
         // We filter out legs that are already finished, UNLESS they are in a "WAITING" state for re-entry.
-        const activeLegs = strategy.legs.filter(leg => !(leg.exited && !["WAITING_FOR_RECOST", "WAITING_FOR_MNTM", "WAITING_FOR_RE_ASAP", "WAITING_FOR_LAZY", "WAITING_FOR_RESL_MNTM", "WAITING_FOR_RE_HIGH", "WAITING_FOR_RE_LOW", "WAITING_FOR_SIMPLE_MNTM", "WAITING_FOR_FILL", "WAITING_FOR_INTERNAL_FALLBACK", "WAITING_FOR_REENTRY_COND"].includes(leg.state)));
+        const activeLegs = strategy.legs.filter(leg => !(leg.exited && !["WAITING_FOR_RECOST", "WAITING_FOR_MNTM", "WAITING_FOR_RE_ASAP", "WAITING_FOR_LAZY", "WAITING_FOR_RESL_MNTM", "WAITING_FOR_RETGT_MNTM", "WAITING_FOR_RE_HIGH", "WAITING_FOR_RE_LOW", "WAITING_FOR_SIMPLE_MNTM", "WAITING_FOR_FILL", "WAITING_FOR_INTERNAL_FALLBACK", "WAITING_FOR_REENTRY_COND"].includes(leg.state)));
         if (activeLegs.length === 0) return;
 
         const ltpMap = globalLtpMap;
@@ -91,7 +168,11 @@ async function monitorStrategyLoop(strategyId, strategy) {
         for (const leg of activeLegs) {
             if (strategy.marginErrorTriggered || strategy.status === "CLOSING" || strategy.status === "EXITED") return;
             const currentMinute = currentTime.substring(0, 5);
-            const isReentryBlockedThisMinute = leg.leg.no_reentry_on_sl_candle && leg.slHitMinute === currentMinute;
+            const activeReCfg = getActiveReentryConfig(leg);
+            const blockExitCandle = leg.reentryTrigger === "TARGET"
+                ? !!activeReCfg.no_reentry_on_target_candle
+                : !!(activeReCfg.no_reentry_on_sl_candle ?? leg.leg.no_reentry_on_sl_candle);
+            const isReentryBlockedThisMinute = blockExitCandle && leg.slHitMinute === currentMinute;
 
             // PHASE 1: Immediate Action States
             if (leg.state === "WAITING_FOR_RE_ASAP") {
@@ -210,6 +291,7 @@ async function monitorStrategyLoop(strategyId, strategy) {
                                                 leg.exchangeSlProcessed = false;
                                             }
                                         }
+                                        initializeLegTargetSync(leg, config, { isEntryMinute: true });
                                     } else if (fillMeta.isMarginError) {
                                         await squareOffAndStopOnMarginError(strategyId, `Margin Error for ${leg.instrument?.symbol}: ${fillMeta.reason}`);
                                     }
@@ -245,8 +327,9 @@ async function monitorStrategyLoop(strategyId, strategy) {
                     if (isReentryBlockedThisMinute) continue;
 
                     const isHigh = leg.state === "WAITING_FOR_RE_HIGH";
-                    const rtpOnClose = !!(isHigh ? leg.leg.rehigh_rtp_on_close : leg.leg.relow_rtp_on_close);
-                    const mntmEnabled = !!(isHigh ? leg.leg.rehigh_mntm_enabled : leg.leg.relow_mntm_enabled);
+                    const reCfg = getActiveReentryConfig(leg);
+                    const rtpOnClose = !!(isHigh ? reCfg.rehigh_rtp_on_close : reCfg.relow_rtp_on_close);
+                    const mntmEnabled = !!(isHigh ? reCfg.rehigh_mntm_enabled : reCfg.relow_mntm_enabled);
                     const reSeconds = parseInt(currentTime.split(":")[2], 10);
                     const prevTick = leg.last_tick_price;
                     const tag = isHigh ? "RE-HIGH" : "RE-LOW";
@@ -256,14 +339,14 @@ async function monitorStrategyLoop(strategyId, strategy) {
                         tracker: leg,
                         isHigh,
                         rtpOnClose,
-                        mode: isHigh ? (leg.leg.rehigh_mode || "REHIGH_MINUS_PTS") : (leg.leg.relow_mode || "RELOW_PLUS_PTS"),
-                        val: isHigh ? leg.leg.rehigh_value : leg.leg.relow_value,
+                        mode: isHigh ? (reCfg.rehigh_mode || "REHIGH_MINUS_PTS") : (reCfg.relow_mode || "RELOW_PLUS_PTS"),
+                        val: isHigh ? reCfg.rehigh_value : reCfg.relow_value,
                         tickPrice,
                         currentMinute,
                         currentSeconds: reSeconds,
                         mntmEnabled,
-                        mntmMode: isHigh ? (leg.leg.rehigh_mntm_mode || "REHIGH_PLUS_PCT") : (leg.leg.relow_mntm_mode || "RELOW_PLUS_PCT"),
-                        mntmVal: isHigh ? leg.leg.rehigh_mntm_value : leg.leg.relow_mntm_value,
+                        mntmMode: isHigh ? (reCfg.rehigh_mntm_mode || "REHIGH_PLUS_PCT") : (reCfg.relow_mntm_mode || "RELOW_PLUS_PCT"),
+                        mntmVal: isHigh ? reCfg.rehigh_mntm_value : reCfg.relow_mntm_value,
                         isRtpMet: !!leg.rtp_met,
                         triggerKey: isHigh ? "re_high_trigger_price" : "re_low_trigger_price",
                         addStrategyLog,
@@ -583,6 +666,7 @@ async function monitorStrategyLoop(strategyId, strategy) {
                                 leg.initialSlTriggerPrice = prices?.trigger || null;
                                 leg.slLimitPrice = prices?.limit || null;
                             }
+                            initializeLegTargetSync(leg, config, { isEntryMinute: true });
                         } else {
                             // Live order placement for Simple Momentum
                             const variety = config.variety === "STOPLOSS" ? "NORMAL" : (config.variety || "NORMAL");
@@ -713,6 +797,7 @@ async function monitorStrategyLoop(strategyId, strategy) {
                                                     leg.initialSlTriggerPrice = prices?.trigger;
                                                     leg.slLimitPrice = prices?.limit;
                                                 }
+                                                initializeLegTargetSync(leg, config, { isEntryMinute: true });
                                             } else if (fillMeta.isMarginError) {
                                                 await squareOffAndStopOnMarginError(strategyId, `Margin Error for ${leg.instrument?.symbol}: ${fillMeta.reason}`);
                                             }
@@ -742,152 +827,44 @@ async function monitorStrategyLoop(strategyId, strategy) {
 
             // 2. Re-Cost Cross Logic
             if (leg.state === "WAITING_FOR_MNTM" && leg.last_tick_price !== null) {
-                if (isReentryBlockedThisMinute) {
-                    leg.last_tick_price = leg.currentLtp;
-                    continue;
-                }
-
-                const isSlCandle = (leg.slHitMinute === currentMinute);
-                const currentTick = leg.currentLtp;
-                const prevTick = leg.last_tick_price;
-                const rtp = leg.recost_trigger_price;
-                const candleOpen = leg.candleOpen ?? currentTick;
-                let triggerReEntry = false;
-
-                const recostMode = leg.leg.recost_mode || "RECOST_PLUS_PCT";
-                if (isSlCandle) {
-                    // Normal tick-by-tick price monitoring on the SL candle
-                    if (recostMode.includes("PLUS")) {
-                        if (prevTick <= rtp && currentTick >= rtp) triggerReEntry = true;
-                    } else {
-                        if (prevTick >= rtp && currentTick <= rtp) triggerReEntry = true;
-                    }
-                } else {
-                    // Subsequent candles: candle open price check
-                    if (recostMode.includes("PLUS")) {
-                        if (candleOpen > rtp) {
-                            if (currentTick <= rtp) triggerReEntry = true;
-                        } else {
-                            if (prevTick <= rtp && currentTick >= rtp) triggerReEntry = true;
-                        }
-                    } else {
-                        if (candleOpen < rtp) {
-                            if (currentTick >= rtp) triggerReEntry = true;
-                        } else {
-                            if (prevTick >= rtp && currentTick <= rtp) triggerReEntry = true;
-                        }
-                    }
-                }
-
-                if (triggerReEntry) {
-                    if (leg.leg.recost_mntm_enabled) {
-                        if (!leg.rtp_met) {
-                            leg.rtp_met = true;
-                            const mntmMode = leg.leg.recost_mntm_mode || "RECOST_PLUS_PCT";
-                            const mntmVal = parseFloat(leg.leg.recost_mntm_value || 0);
-                            let mtp = rtp;
-                            if (mntmMode === "RECOST_PLUS_PCT" || mntmMode === "PLUS_PCT" || mntmMode === "PERCENTAGE") mtp = rtp + (rtp * mntmVal / 100);
-                            else if (mntmMode === "RECOST_PLUS_PTS" || mntmMode === "PLUS_PTS" || mntmMode === "POINTS") mtp = rtp + mntmVal;
-                            else if (mntmMode === "RECOST_MINUS_PCT" || mntmMode === "MINUS_PCT") mtp = rtp - (rtp * mntmVal / 100);
-                            else if (mntmMode === "RECOST_MINUS_PTS" || mntmMode === "MINUS_PTS") mtp = rtp - mntmVal;
-                            leg.mtp = roundToTick(mtp);
-                            addStrategyLog(strategyId, `[RE-COST MNTM] RTP ₹${rtp} reached for ${leg.instrument?.symbol}. Monitoring internally for MTP ₹${leg.mtp}...`, "INFO");
-                        }
-                    } else {
-                        await handleReentryCost({ leg, config, strategyId, addStrategyLog, currentTick });
-                    }
-                }
-
-                if (leg.leg.recost_mntm_enabled && leg.rtp_met) {
-                    const targetMtp = leg.mtp;
-                    let mtpHit = false;
-                    if (targetMtp > rtp) {
-                        if ((prevTick !== null && prevTick <= targetMtp && currentTick >= targetMtp) || currentTick >= targetMtp) mtpHit = true;
-                    } else if (targetMtp < rtp) {
-                        if ((prevTick !== null && prevTick >= targetMtp && currentTick <= targetMtp) || currentTick <= targetMtp) mtpHit = true;
-                    } else {
-                        mtpHit = true;
-                    }
-                    if (mtpHit) {
-                        addStrategyLog(strategyId, `[RE-COST MNTM] MTP ₹${targetMtp} reached for ${leg.instrument?.symbol}. Placing LIMIT order...`, "INFO");
-                        await handleReentryCost({ leg, config, strategyId, addStrategyLog, currentTick });
-                    }
-                }
+                await processLevelReentryTick({
+                    leg, config, strategyId, addStrategyLog, currentMinute, isReentryBlockedThisMinute,
+                    rtp: leg.recost_trigger_price,
+                    mode: activeReCfg.recost_mode || "RECOST_PLUS_PCT",
+                    mntmEnabled: !!activeReCfg.recost_mntm_enabled,
+                    mntmMode: activeReCfg.recost_mntm_mode || "RECOST_PLUS_PCT",
+                    mntmVal: activeReCfg.recost_mntm_value,
+                    tag: "RE-COST",
+                    onTrigger: (currentTick) => handleReentryCost({ leg, config, strategyId, addStrategyLog, currentTick })
+                });
             }
 
             // 2b. Re-SL Cross Logic
             if (leg.state === "WAITING_FOR_RESL_MNTM" && leg.last_tick_price !== null) {
-                if (isReentryBlockedThisMinute) {
-                    leg.last_tick_price = leg.currentLtp;
-                    continue;
-                }
+                await processLevelReentryTick({
+                    leg, config, strategyId, addStrategyLog, currentMinute, isReentryBlockedThisMinute,
+                    rtp: leg.resl_trigger_price,
+                    mode: activeReCfg.resl_mode || "RESL_PLUS_PCT",
+                    mntmEnabled: !!activeReCfg.resl_mntm_enabled,
+                    mntmMode: activeReCfg.resl_mntm_mode || "RESL_PLUS_PCT",
+                    mntmVal: activeReCfg.resl_mntm_value,
+                    tag: "RE-SL",
+                    onTrigger: (currentTick) => handleReentryReSL({ leg, config, strategyId, addStrategyLog, currentTick })
+                });
+            }
 
-                const isSlCandle = (leg.slHitMinute === currentMinute);
-                const currentTick = leg.currentLtp;
-                const prevTick = leg.last_tick_price;
-                const rtp = leg.resl_trigger_price;
-                const candleOpen = leg.candleOpen ?? currentTick;
-                let triggerReEntry = false;
-
-                const reslMode = leg.leg.resl_mode || "RESL_PLUS_PCT";
-                if (isSlCandle) {
-                    // Normal tick-by-tick price monitoring on the SL candle
-                    if (reslMode.includes("PLUS")) {
-                        if (prevTick <= rtp && currentTick >= rtp) triggerReEntry = true;
-                    } else {
-                        if (prevTick >= rtp && currentTick <= rtp) triggerReEntry = true;
-                    }
-                } else {
-                    // Subsequent candles: candle open price check
-                    if (reslMode.includes("PLUS")) {
-                        if (candleOpen > rtp) {
-                            if (currentTick <= rtp) triggerReEntry = true;
-                        } else {
-                            if (prevTick <= rtp && currentTick >= rtp) triggerReEntry = true;
-                        }
-                    } else {
-                        if (candleOpen < rtp) {
-                            if (currentTick >= rtp) triggerReEntry = true;
-                        } else {
-                            if (prevTick >= rtp && currentTick <= rtp) triggerReEntry = true;
-                        }
-                    }
-                }
-
-                if (triggerReEntry) {
-                    if (leg.leg.resl_mntm_enabled) {
-                        if (!leg.rtp_met) {
-                            leg.rtp_met = true;
-                            const mntmMode = leg.leg.resl_mntm_mode || "RESL_PLUS_PCT";
-                            const mntmVal = parseFloat(leg.leg.resl_mntm_value || 0);
-                            let mtp = rtp;
-                            if (mntmMode === "RESL_PLUS_PCT" || mntmMode === "PLUS_PCT" || mntmMode === "PERCENTAGE") mtp = rtp + (rtp * mntmVal / 100);
-                            else if (mntmMode === "RESL_PLUS_PTS" || mntmMode === "PLUS_PTS" || mntmMode === "POINTS") mtp = rtp + mntmVal;
-                            else if (mntmMode === "RESL_MINUS_PCT" || mntmMode === "MINUS_PCT") mtp = rtp - (rtp * mntmVal / 100);
-                            else if (mntmMode === "RESL_MINUS_PTS" || mntmMode === "MINUS_PTS") mtp = rtp - mntmVal;
-                            leg.mtp = roundToTick(mtp);
-                            addStrategyLog(strategyId, `[RE-SL MNTM] RTP ₹${rtp} reached for ${leg.instrument?.symbol}. Monitoring internally for MTP ₹${leg.mtp}...`, "INFO");
-                        }
-                    } else {
-                        await handleReentryReSL({ leg, config, strategyId, addStrategyLog, currentTick });
-                    }
-                }
-
-                if (leg.leg.resl_mntm_enabled && leg.rtp_met) {
-                    const targetMtp = leg.mtp;
-                    let mtpHit = false;
-                    if (targetMtp > rtp) {
-                        if ((prevTick !== null && prevTick <= targetMtp && currentTick >= targetMtp) || currentTick >= targetMtp) mtpHit = true;
-                    } else if (targetMtp < rtp) {
-                        if ((prevTick !== null && prevTick >= targetMtp && currentTick <= targetMtp) || currentTick <= targetMtp) mtpHit = true;
-                    } else {
-                        mtpHit = true;
-                    }
-                    if (mtpHit) {
-                        addStrategyLog(strategyId, `[RE-SL MNTM] MTP ₹${targetMtp} reached for ${leg.instrument?.symbol}. Placing LIMIT order...`, "INFO");
-                        await handleReentryReSL({ leg, config, strategyId, addStrategyLog, currentTick });
-                    }
-                }
+            // 2b.1 Re-Target Cross Logic
+            if (leg.state === "WAITING_FOR_RETGT_MNTM" && leg.last_tick_price !== null) {
+                await processLevelReentryTick({
+                    leg, config, strategyId, addStrategyLog, currentMinute, isReentryBlockedThisMinute,
+                    rtp: leg.retgt_trigger_price,
+                    mode: activeReCfg.retgt_mode || "RETGT_PLUS_PCT",
+                    mntmEnabled: !!activeReCfg.retgt_mntm_enabled,
+                    mntmMode: activeReCfg.retgt_mntm_mode || "RETGT_PLUS_PCT",
+                    mntmVal: activeReCfg.retgt_mntm_value,
+                    tag: "RE-TARGET",
+                    onTrigger: (currentTick) => handleReentryReTarget({ leg, config, strategyId, addStrategyLog, currentTick })
+                });
             }
 
             // 2b.2 Re-entry Conditions (Multiple OR / AND)
@@ -1042,6 +1019,7 @@ async function monitorStrategyLoop(strategyId, strategy) {
                                         leg.exchangeSlProcessed = false;
                                     }
                                 }
+                                initializeLegTargetSync(leg, config, { isEntryMinute: true });
                             }
                         } catch (e) {
                             console.error("[RE-INIT] Fill monitoring failed:", e.message);
@@ -1183,14 +1161,19 @@ async function monitorStrategyLoop(strategyId, strategy) {
         if (leg.state !== "ACTIVE" && leg.state !== "VIRTUAL_MONITORING") continue;
 
         let isEntryMinute = false;
-        const isReenteredForTimer = leg.reentry_count > 0;
-        const hasMultiplier = isReenteredForTimer ? leg.leg.reentry_sl_multiplier_entry_candle : leg.leg.sl_multiplier_entry_candle;
-        if ((config.no_sl_on_entry_candle || hasMultiplier) && leg.entryTime) {
+        let isActualEntryMinute = false;
+        if (leg.entryTime) {
             const { getISTTime } = require("./strategy.time");
-            const currentMinute = getISTTime().substring(0, 5);
+            const currentMinuteStr = getISTTime().substring(0, 5);
             const entryTimeStr = leg.entryTime.includes(' ') ? leg.entryTime.split(' ')[1] : leg.entryTime;
             const entryMinute = entryTimeStr.substring(0, 5);
-            isEntryMinute = (currentMinute === entryMinute);
+            isActualEntryMinute = (currentMinuteStr === entryMinute);
+
+            const isReenteredForTimer = leg.reentry_count > 0;
+            const hasMultiplier = isReenteredForTimer ? leg.leg.reentry_sl_multiplier_entry_candle : leg.leg.sl_multiplier_entry_candle;
+            if (config.no_sl_on_entry_candle || hasMultiplier) {
+                isEntryMinute = isActualEntryMinute;
+            }
         }
 
         if (!isEntryMinute) {
@@ -1300,7 +1283,22 @@ async function monitorStrategyLoop(strategyId, strategy) {
             }
         }
 
-        const evalResult = evaluateLegLimits({ leg, config, strategyId, addStrategyLog, isMinuteClose, isEntryMinute });
+        if (!isActualEntryMinute && leg.target_multiplier_applied && leg.entryPrice) {
+            const tgtParams = resolveLegTargetParams(leg, config);
+            if (tgtParams.isTargetEnabled && parseFloat(tgtParams.activeTargetValue || 0) > 0) {
+                const basePriceForTarget = (tgtParams.isTargetCandleOpen && leg.entryCandleOpen) ? leg.entryCandleOpen : leg.entryPrice;
+                const normalTargetTrigger = computeTargetTriggerPrice(basePriceForTarget, leg.leg.side, tgtParams.activeTargetType, tgtParams.activeTargetValue);
+                if (normalTargetTrigger) {
+                    leg.target_multiplier_applied = false;
+                    leg.targetTriggerPrice = normalTargetTrigger;
+                    leg.initialTargetTriggerPrice = normalTargetTrigger;
+                    const candleOpenMsg = tgtParams.isTargetCandleOpen ? ` (based on Entry Candle Open ₹${Number(basePriceForTarget).toFixed(2)}, Traded Entry Price: ₹${Number(leg.entryPrice).toFixed(2)})` : '';
+                    addStrategyLog(strategyId, `[Target Multiplier] Reverted Target for ${leg.instrument?.symbol} to normal price ₹${normalTargetTrigger}${candleOpenMsg} after entry minute.`, "INFO");
+                }
+            }
+        }
+
+        const evalResult = evaluateLegLimits({ leg, config, strategyId, addStrategyLog, isMinuteClose, isEntryMinute, isActualEntryMinute });
 
         // Debug TSL re-entry
         if (leg.reentry_count > 0 && leg.leg.tsl_enabled) {
@@ -1313,6 +1311,13 @@ async function monitorStrategyLoop(strategyId, strategy) {
             if (!leg.slTriggerPrice) leg.slTriggerPrice = evalResult.tslUpdates.initTrigger;
             if (!leg.slLimitPrice) leg.slLimitPrice = evalResult.tslUpdates.initLimit;
             addStrategyLog(strategyId, `[MONITOR] Recovered missing Initial SL for ${leg.instrument?.symbol}: ₹${leg.initialSlTriggerPrice}`, "INFO");
+        }
+
+        if (evalResult.initTargetReq && evalResult.targetUpdates) {
+            leg.initialTargetTriggerPrice = evalResult.targetUpdates.initTarget;
+            if (!leg.targetTriggerPrice) leg.targetTriggerPrice = evalResult.targetUpdates.initTarget;
+            if (evalResult.targetUpdates.multiplierApplied) leg.target_multiplier_applied = true;
+            addStrategyLog(strategyId, `[MONITOR] Initialized Target for ${leg.instrument?.symbol}: ₹${leg.targetTriggerPrice}`, "INFO");
         }
 
         if (evalResult.tslStepped) {

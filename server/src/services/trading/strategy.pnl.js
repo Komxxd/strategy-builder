@@ -1,4 +1,4 @@
-const { roundToTick, getLimitOffsetAmt, computeStopLossExitPrices } = require("./strategy.offset");
+const { roundToTick, getLimitOffsetAmt, computeStopLossExitPrices, computeTargetTriggerPrice, resolveLegTargetParams } = require("./strategy.offset");
 
 /**
  * Returns true if the leg represents one of the strategy's starting legs
@@ -107,13 +107,58 @@ function checkOverallPnlLimits({ config, totalPnlRupees, avgPnl, initialAvgPnl, 
     return { hit: false };
 }
 
-function evaluateLegLimits({ leg, config, strategyId, addStrategyLog, isMinuteClose, isEntryMinute }) {
+function initializeLegTargetSync(leg, config, { isEntryMinute = true, overrideTriggerPrice = null } = {}) {
+    if (!leg || !leg.entryPrice) return null;
+
+    const {
+        isTargetEnabled,
+        activeTargetType,
+        activeTargetValue,
+        isMultiplierEntryCandle,
+        multiplierValue,
+        isTargetCandleOpen
+    } = resolveLegTargetParams(leg, config);
+
+    if (!isTargetEnabled) return null;
+
+    if (overrideTriggerPrice && Number(overrideTriggerPrice) > 0) {
+        const trigger = roundToTick(Number(overrideTriggerPrice));
+        leg.targetTriggerPrice = trigger;
+        if (leg.initialTargetTriggerPrice === undefined || leg.initialTargetTriggerPrice === null) {
+            leg.initialTargetTriggerPrice = trigger;
+        }
+        return { initialized: true, trigger, basePrice: leg.entryPrice, isTargetCandleOpen, multiplierApplied: false };
+    }
+
+    const numericVal = parseFloat(activeTargetValue || 0);
+    if (isNaN(numericVal) || numericVal <= 0) return null;
+
+    const basePrice = (isTargetCandleOpen && leg.entryCandleOpen) ? leg.entryCandleOpen : leg.entryPrice;
+    let effectiveVal = numericVal;
+    let multiplierApplied = false;
+    if (isEntryMinute && isMultiplierEntryCandle && parseFloat(multiplierValue) > 0) {
+        effectiveVal = numericVal * parseFloat(multiplierValue);
+        leg.target_multiplier_applied = true;
+        multiplierApplied = true;
+    }
+
+    const trigger = computeTargetTriggerPrice(basePrice, leg.leg.side, activeTargetType, effectiveVal);
+    if (!trigger) return null;
+
+    leg.targetTriggerPrice = trigger;
+    leg.initialTargetTriggerPrice = trigger;
+    return { initialized: true, trigger, basePrice, isTargetCandleOpen, multiplierApplied };
+}
+
+function evaluateLegLimits({ leg, config, strategyId, addStrategyLog, isMinuteClose, isEntryMinute, isActualEntryMinute }) {
     let result = {
         isHit: false,
         exitReason: "LEG_STOP_LOSS",
         tslStepped: false,
         tslUpdates: null,
-        initSlReq: false
+        initSlReq: false,
+        initTargetReq: false,
+        targetUpdates: null
     };
 
     // 1. Evaluate Trailing Stop Loss mathematically (Step-based Tracking)
@@ -315,11 +360,54 @@ function evaluateLegLimits({ leg, config, strategyId, addStrategyLog, isMinuteCl
         }
     }
 
+    // 3. Evaluate Per-Leg Target (not deferred by no_sl_on_entry_candle)
+    if (!result.isHit && leg.entryPrice && leg.currentLtp !== null) {
+        const tgtParams = resolveLegTargetParams(leg, config);
+        const rawTgtVal = parseFloat(tgtParams.activeTargetValue || 0);
+
+        if (tgtParams.isTargetEnabled && !isNaN(rawTgtVal) && rawTgtVal > 0) {
+            const actualEntryMinute = isActualEntryMinute !== undefined ? isActualEntryMinute : isEntryMinute;
+            let activeTargetTrigger = leg.targetTriggerPrice;
+
+            if (activeTargetTrigger === undefined || activeTargetTrigger === null) {
+                const basePrice = (tgtParams.isTargetCandleOpen && leg.entryCandleOpen) ? leg.entryCandleOpen : leg.entryPrice;
+                let effectiveVal = rawTgtVal;
+                let multiplierApplied = false;
+                if (actualEntryMinute && tgtParams.isMultiplierEntryCandle && parseFloat(tgtParams.multiplierValue) > 0) {
+                    effectiveVal = rawTgtVal * parseFloat(tgtParams.multiplierValue);
+                    multiplierApplied = true;
+                }
+                const calcTrigger = computeTargetTriggerPrice(basePrice, leg.leg.side, tgtParams.activeTargetType, effectiveVal);
+                if (calcTrigger) {
+                    activeTargetTrigger = calcTrigger;
+                    result.initTargetReq = true;
+                    result.targetUpdates = {
+                        initTarget: calcTrigger,
+                        multiplierApplied
+                    };
+                }
+            }
+
+            if (activeTargetTrigger) {
+                const isTargetHit = leg.leg.side === "BUY"
+                    ? leg.currentLtp >= activeTargetTrigger
+                    : leg.currentLtp <= activeTargetTrigger;
+
+                if (isTargetHit) {
+                    result.isHit = true;
+                    result.exitReason = "LEG_TARGET";
+                    result.requiresExchangeValidation = false;
+                }
+            }
+        }
+    }
+
     return result;
 }
 
 module.exports = {
     computeStrategyTradedValues,
     checkOverallPnlLimits,
-    evaluateLegLimits
+    evaluateLegLimits,
+    initializeLegTargetSync
 };

@@ -1,6 +1,7 @@
-const { roundToTick, getLimitOffsetAmt, computeStopLossExitPrices } = require("./strategy.offset");
+const { roundToTick, getLimitOffsetAmt, computeStopLossExitPrices, computeRelativeTriggerPrice, getActiveReentryConfig, incrementLegReentryCount } = require("./strategy.offset");
 const { placeOrder, placeStopLossWithRetry, resolveReentryOrderFill, handleReentryPlacementError } = require("./strategy.execution");
 const { getISTTime, getISTExchangeFormat, isWithinSecondsOfExit } = require("./strategy.time");
+const { initializeLegTargetSync } = require("./strategy.pnl");
 
 async function handleReentryCost({ leg, config, strategyId, addStrategyLog, currentTick }) {
     const isVirtual = config?.is_virtual === true || leg.is_virtual_leg === true;
@@ -11,22 +12,16 @@ async function handleReentryCost({ leg, config, strategyId, addStrategyLog, curr
         return;
     }
     const rtp = leg.recost_trigger_price;
+    const reCfg = getActiveReentryConfig(leg);
     addStrategyLog(strategyId, `Momentum Hit for ${leg.instrument.symbol}: Price ₹${currentTick} crossed RTP ₹${rtp}. Re-entering...`, "INFO");
-    leg.reentry_count = (leg.reentry_count || 0) + 1;
+    incrementLegReentryCount(leg);
     let targetPrice = rtp;
 
-    if (leg.leg.recost_mntm_enabled) {
+    if (reCfg.recost_mntm_enabled) {
         console.log(`[RE-COST MNTM] Condition met for ${leg.instrument.symbol} at ${currentTick}! Target RTP (${rtp}) Reached. Calculating MTP...`);
-        const mntmMode = leg.leg.recost_mntm_mode || "RECOST_PLUS_PCT";
-        const mntmVal = parseFloat(leg.leg.recost_mntm_value || 0);
-        let mtp = rtp;
-
-        if (mntmMode === "RECOST_PLUS_PCT" || mntmMode === "PLUS_PCT" || mntmMode === "PERCENTAGE") mtp = rtp + (rtp * mntmVal / 100);
-        else if (mntmMode === "RECOST_PLUS_PTS" || mntmMode === "PLUS_PTS" || mntmMode === "POINTS") mtp = rtp + mntmVal;
-        else if (mntmMode === "RECOST_MINUS_PCT" || mntmMode === "MINUS_PCT") mtp = rtp - (rtp * mntmVal / 100);
-        else if (mntmMode === "RECOST_MINUS_PTS" || mntmMode === "MINUS_PTS") mtp = rtp - mntmVal;
-
-        targetPrice = roundToTick(mtp);
+        const mntmMode = reCfg.recost_mntm_mode || "RECOST_PLUS_PCT";
+        const mntmVal = parseFloat(reCfg.recost_mntm_value || 0);
+        targetPrice = computeRelativeTriggerPrice(rtp, mntmMode, mntmVal);
         leg.mtp = targetPrice;
     } else {
         console.log(`[RE-COST MNTM] Condition met for ${leg.instrument.symbol} at ${currentTick}! Target RTP (${rtp}) Reached. Placing order...`);
@@ -168,6 +163,7 @@ async function handleReentryCost({ leg, config, strategyId, addStrategyLog, curr
                         leg.slLimitPrice = prices?.limit;
                         leg.exchangeSlProcessed = false;
                     }
+                    initializeLegTargetSync(leg, config, { isEntryMinute: true });
                 }
             } catch (e) {
                 console.error("[RE-COST] Fill monitoring failed:", e.message);

@@ -1,7 +1,8 @@
 const { placeOrder, placeStopLossWithRetry, modifyOrderLocallyOrViaWorker, resolveReentryOrderFill, handleReentryPlacementError } = require("./strategy.execution");
-const { roundToTick, computeStopLossExitPrices, getLimitOffsetAmt } = require("./strategy.offset");
+const { roundToTick, computeStopLossExitPrices, getLimitOffsetAmt, computeRelativeTriggerPrice, getActiveReentryConfig, incrementLegReentryCount } = require("./strategy.offset");
 const { getISTTime, getISTExchangeFormat, isWithinSecondsOfExit } = require("./strategy.time");
 const { getAuthorizedInstance } = require("../../config/smartapi");
+const { initializeLegTargetSync } = require("./strategy.pnl");
 
 /**
  * Handles re-entry for "RE HIGH" mode.
@@ -15,23 +16,18 @@ async function handleReentryHigh({ leg, config, strategyId, addStrategyLog, curr
         return;
     }
     // 1. Setup the basic details
+    const reCfg = getActiveReentryConfig(leg);
     const side = leg.leg.side;
-    const rtp = (leg.leg.rehigh_rtp_on_close && leg.committed_rtp !== undefined) ? leg.committed_rtp : leg.re_high_trigger_price;
+    const rtp = (reCfg.rehigh_rtp_on_close && leg.committed_rtp !== undefined) ? leg.committed_rtp : leg.re_high_trigger_price;
     const currentPrice = currentTick || leg.currentLtp;
     const offsetAmt = isPaperTrading ? 0 : getLimitOffsetAmt(rtp, config);
 
     // 2. Decide the Target Price (MTP or RTP)
     let targetPrice = rtp;
-    if (leg.leg.rehigh_mntm_enabled) {
-        const mntmMode = leg.leg.rehigh_mntm_mode || "REHIGH_PLUS_PCT";
-        const mntmVal = parseFloat(leg.leg.rehigh_mntm_value || 0);
-        let mtp = rtp;
-        if (mntmMode === "REHIGH_PLUS_PCT" || mntmMode === "PLUS_PCT" || mntmMode === "PERCENTAGE") mtp = rtp + (rtp * mntmVal / 100);
-        else if (mntmMode === "REHIGH_PLUS_PTS" || mntmMode === "PLUS_PTS" || mntmMode === "POINTS") mtp = rtp + mntmVal;
-        else if (mntmMode === "REHIGH_MINUS_PCT" || mntmMode === "MINUS_PCT") mtp = rtp - (rtp * mntmVal / 100);
-        else if (mntmMode === "REHIGH_MINUS_PTS" || mntmMode === "MINUS_PTS") mtp = rtp - mntmVal;
-        
-        targetPrice = roundToTick(mtp);
+    if (reCfg.rehigh_mntm_enabled) {
+        const mntmMode = reCfg.rehigh_mntm_mode || "REHIGH_PLUS_PCT";
+        const mntmVal = parseFloat(reCfg.rehigh_mntm_value || 0);
+        targetPrice = computeRelativeTriggerPrice(rtp, mntmMode, mntmVal);
         leg.mtp = targetPrice; // Set MTP for frontend display
     } else {
         leg.mtp = null; // Clear MTP if disabled
@@ -207,11 +203,12 @@ async function monitorReentryFill(leg, config, strategyId, addStrategyLog, order
             leg.entryTime = fillMeta.time || getISTExchangeFormat();
             leg.original_traded_price = fill;
             leg.tslReferencePrice = fill;
-            leg.reentry_count = (leg.reentry_count || 0) + 1;
+            incrementLegReentryCount(leg);
             addStrategyLog(strategyId, `[RE-HIGH] Re-entry filled for ${leg.instrument.symbol} at ₹${fill}. Peak reached: ₹${leg.final_peak_reached}`, "INFO");
 
-            // Redeploy SL
+            // Redeploy SL & initialize Target
             await deployReentrySL(leg, config, strategyId, addStrategyLog);
+            initializeLegTargetSync(leg, config, { isEntryMinute: true });
         }
     } catch (e) {
         console.error("[RE-HIGH] Fill monitoring error:", e.message);

@@ -729,6 +729,7 @@ async function placeExitOrder({ config, leg, instrument, exitType }) {
         const strategyId = config.id || "system";
         let orderData = null;
         let useSlOrder = false;
+        let slAlreadyDead = false;
 
         // Try to convert the existing SL order into our Exit LIMIT order to avoid cancel/replace race conditions
         if (leg.slOrderId && leg.slUniqueOrderId) {
@@ -739,6 +740,7 @@ async function placeExitOrder({ config, leg, instrument, exitType }) {
 
                 if (slStatus.rejected || slStatus.reason?.toLowerCase().includes('cancelled')) {
                     console.warn(`[Exit] SL Order ${leg.slOrderId} was manually cancelled or rejected. Proceeding to place fresh exit order.`);
+                    slAlreadyDead = true;
                     // We let orderData remain null, so it falls through to placing a fresh order
                 } else if (slStatus.filled) {
                     console.warn(`[Exit] SL Order ${leg.slOrderId} is already filled! Marking leg as exited.`);
@@ -793,6 +795,13 @@ async function placeExitOrder({ config, leg, instrument, exitType }) {
                 isExitOrder: true
             };
             orderData = await placeOrder(closeConfig, instrument, config.connectionId);
+            if (leg.slOrderId && !slAlreadyDead) {
+                try {
+                    await cancelOrder(config, "STOPLOSS", leg.slOrderId);
+                } catch (cancelErr) {
+                    console.warn(`[Exit] Cleanup cancel of fallback SL order ${leg.slOrderId} failed: ${cancelErr.message}`);
+                }
+            }
         }
 
         leg.exitOrderId = orderData.orderid;

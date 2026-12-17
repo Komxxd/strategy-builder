@@ -3,6 +3,7 @@ const { calculateMomentumTarget } = require("./strategy.momentum");
 const { getISTTime, getISTExchangeFormat, isWithinSecondsOfExit } = require("./strategy.time");
 const { computeStopLossExitPrices, getLimitOffsetAmt, resolveUniversalOrderParams } = require("./strategy.offset");
 const { placeOrder, resolveReentryOrderFill, isMarginError } = require("./strategy.execution");
+const { initializeLegTargetSync } = require("./strategy.pnl");
 const marketService = require("../market.service");
 
 async function handleLazyLeg({ leg, config, strategyId, addStrategyLog }) {
@@ -84,12 +85,13 @@ async function handleLazyLeg({ leg, config, strategyId, addStrategyLog }) {
                 leg.peakPrice = instLtp; 
                 leg.tslReferencePrice = instLtp; 
                 addStrategyLog(strategyId, `[LAZY LEG PAPER] ${targetInstrument.symbol} entered at ₹${instLtp}`, "INFO");
-                if (config.variety === "STOPLOSS") {
+                if (config.variety === "STOPLOSS" && leg.leg.sl_enabled !== false) {
                     const prices = computeStopLossExitPrices(leg.entryPrice, leg.leg.side, leg.leg.sl_type || "PERCENTAGE", leg.leg.stop_loss || 0, getLimitOffsetAmt(leg.entryPrice, config), 'POINTS');
                     leg.slTriggerPrice = prices?.trigger;
                     leg.initialSlTriggerPrice = prices?.trigger;
                     leg.slLimitPrice = prices?.limit;
                 }
+                initializeLegTargetSync(leg, config, { isEntryMinute: true });
             } else {
                 const offsetAmt = getLimitOffsetAmt(instLtp, config);
                 const params = resolveUniversalOrderParams({ targetPrice: instLtp, currentLtp: instLtp, side: leg.leg.side, offset: offsetAmt });
@@ -145,7 +147,7 @@ async function handleLazyLeg({ leg, config, strategyId, addStrategyLog }) {
                             leg.state = "ACTIVE";
                             addStrategyLog(strategyId, `[LAZY LEG LIVE] ${leg.instrument.symbol} fill confirmed at ₹${fillPrice}`, "INFO");
 
-                            if (config.variety === "STOPLOSS") {
+                            if (config.variety === "STOPLOSS" && leg.leg.sl_enabled !== false) {
                                 let slValueToUse = leg.leg.stop_loss || 0;
                                 if (leg.leg.sl_multiplier_entry_candle && leg.leg.sl_multiplier_value) {
                                     slValueToUse = (leg.leg.stop_loss || 0) * parseFloat(leg.leg.sl_multiplier_value);
@@ -166,6 +168,7 @@ async function handleLazyLeg({ leg, config, strategyId, addStrategyLog }) {
                                 leg.initialSlTriggerPrice = prices?.trigger;
                                 leg.slLimitPrice = prices?.limit;
                             }
+                            initializeLegTargetSync(leg, config, { isEntryMinute: true });
                         }
                     } catch (e) {
                          addStrategyLog(strategyId, `[LAZY LEG LIVE] Fill tracking failed for ${leg.instrument?.symbol}: ${e.message}`, "ERROR");

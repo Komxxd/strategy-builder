@@ -2,15 +2,22 @@ const { getLtpSecure, getLtpWithRetry, addStrategyLog, updateStrategyInMemory } 
 const { getLegStrikeSelection, findClosestPremiumInstrument, findOptionInstrument, calculateSyntheticFuture, getATMStrike } = require("./strategy.instruments");
 const { calculateMomentumTarget, checkMomentumHit } = require("./strategy.momentum");
 const { getISTTime, getISTExchangeFormat } = require("./strategy.time");
-const { getLimitOffsetAmt, roundToTick, computeStopLossExitPrices, resolveUniversalOrderParams } = require("./strategy.offset");
+const { getLimitOffsetAmt, roundToTick, computeStopLossExitPrices, resolveUniversalOrderParams, resolveLegTargetParams } = require("./strategy.offset");
+const { initializeLegTargetSync } = require("./strategy.pnl");
 const { placeOrder, chaseOrderFill, waitForOrderFillPrice, placeStopLossWithRetry, isMarginError } = require("./strategy.execution");
 const marketSocketService = require("../marketSocket.service");
 const { pauseStrategy, squareOffAndStopOnMarginError } = require("./strategy.lifecycle");
 
-async function resolveEntryCandleOpenPrice(leg, config, strategyId) {
-    const isEnabled = leg.is_sl_price_on_candle_open || leg.sl_price_on_candle_open || leg.sl_based_on_candle_open || leg.leg?.is_sl_price_on_candle_open || leg.leg?.sl_price_on_candle_open || leg.leg?.sl_based_on_candle_open || config?.is_sl_price_on_candle_open || config?.sl_price_on_candle_open || config?.sl_based_on_candle_open;
+async function resolveEntryCandleOpenPrice(leg, config, strategyId, options = {}) {
+    const { forceResolve = false, label = "SL Price on Entry Candle Open" } = options;
+    const isSlCandleOpenEnabled = leg.is_sl_price_on_candle_open || leg.sl_price_on_candle_open || leg.sl_based_on_candle_open || leg.leg?.is_sl_price_on_candle_open || leg.leg?.sl_price_on_candle_open || leg.leg?.sl_based_on_candle_open || config?.is_sl_price_on_candle_open || config?.sl_price_on_candle_open || config?.sl_based_on_candle_open;
+    const isTargetCandleOpenEnabled = leg.is_target_price_on_candle_open || leg.target_price_on_candle_open || leg.target_based_on_candle_open || leg.leg?.is_target_price_on_candle_open || leg.leg?.target_price_on_candle_open || leg.leg?.target_based_on_candle_open || config?.is_target_price_on_candle_open || config?.target_price_on_candle_open || config?.target_based_on_candle_open;
+    const isEnabled = forceResolve || isSlCandleOpenEnabled || isTargetCandleOpenEnabled;
     if (!isEnabled || leg.simpleMntmEnabled) {
         return leg.entryPrice;
+    }
+    if (leg._candleOpenResolved && leg.entryCandleOpen > 0) {
+        return leg.entryCandleOpen;
     }
     const { getISTDateOnly, getISTTime } = require("./strategy.time");
     const today = getISTDateOnly();
@@ -55,12 +62,40 @@ async function resolveEntryCandleOpenPrice(leg, config, strategyId) {
     leg.entryCandleOpen = candleOpen;
     leg.candleOpen = candleOpen;
     leg.entryCandleOpenSource = source;
+    leg._candleOpenResolved = true;
 
     if (strategyId) {
-        addStrategyLog(strategyId, `[SL Price on Entry Candle Open] Resolved Entry Candle (${minute}) Open Price for ${leg.instrument.symbol}: ₹${Number(candleOpen).toFixed(2)} [Source: ${source}]. Traded Entry Price: ₹${Number(leg.entryPrice || 0).toFixed(2)}.`, "INFO");
+        addStrategyLog(strategyId, `[${label}] Resolved Entry Candle (${minute}) Open Price for ${leg.instrument.symbol}: ₹${Number(candleOpen).toFixed(2)} [Source: ${source}]. Traded Entry Price: ₹${Number(leg.entryPrice || 0).toFixed(2)}.`, "INFO");
     }
 
     return candleOpen;
+}
+
+async function setupLegTargetOnEntry(leg, config, strategyId, isVirtual = false) {
+    if (!leg || !leg.entryPrice) return;
+    const { isTargetEnabled, isTargetCandleOpen } = resolveLegTargetParams(leg, config);
+    if (!isTargetEnabled) return;
+
+    if (isTargetCandleOpen && !leg.simpleMntmEnabled) {
+        if (isVirtual) {
+            leg.entryCandleOpen = leg.entryCandleOpen || leg.candleOpen || leg.initialLtp || leg.entryPrice;
+        } else {
+            await resolveEntryCandleOpenPrice(leg, config, strategyId, {
+                forceResolve: true,
+                label: "Target Price on Entry Candle Open"
+            });
+        }
+    }
+
+    const tgtInit = initializeLegTargetSync(leg, config, { isEntryMinute: true });
+    if (tgtInit?.initialized && strategyId) {
+        const prefix = isVirtual ? "[VIRTUAL]" : "";
+        if (tgtInit.isTargetCandleOpen) {
+            addStrategyLog(strategyId, `${prefix}[Target Price on Entry Candle Open] Calculated Target for ${leg.instrument?.symbol}: Entry Candle Open ₹${Number(tgtInit.basePrice).toFixed(2)} (vs Entry ₹${Number(leg.entryPrice).toFixed(2)}) → Target: ₹${tgtInit.trigger}`, "INFO");
+        } else {
+            addStrategyLog(strategyId, `${prefix}[Target] Initialized Target for ${leg.instrument?.symbol}: ₹${tgtInit.trigger}${tgtInit.multiplierApplied ? ' (Entry Candle Multiplier)' : ''}`, "INFO");
+        }
+    }
 }
 
 async function handleInitialEntry(strategyId, strategy) {
@@ -272,6 +307,8 @@ async function handleInitialEntry(strategyId, strategy) {
                 base_otp: parseFloat(finalPrice) || instLtp || 0,
                 recost_trigger_price: null,
                 reentry_count: 0,
+                sl_reentry_count: 0,
+                target_reentry_count: 0,
                 is_initial_leg: true,
                 last_tick_price: null,
                 committed_target: null,
@@ -302,8 +339,11 @@ async function handleInitialEntry(strategyId, strategy) {
                 slUniqueOrderId: null,
                 slTriggerPrice: null,
                 slLimitPrice: null,
+                targetTriggerPrice: null,
+                initialTargetTriggerPrice: null,
                 reentry_conditions: item.leg?.reentry_conditions || [],
-                is_sl_price_on_candle_open: !!(item.leg?.is_sl_price_on_candle_open || item.leg?.sl_price_on_candle_open || item.leg?.sl_based_on_candle_open || config?.is_sl_price_on_candle_open || config?.sl_price_on_candle_open || config?.sl_based_on_candle_open)
+                is_sl_price_on_candle_open: !!(item.leg?.is_sl_price_on_candle_open || item.leg?.sl_price_on_candle_open || item.leg?.sl_based_on_candle_open || config?.is_sl_price_on_candle_open || config?.sl_price_on_candle_open || config?.sl_based_on_candle_open),
+                is_target_price_on_candle_open: !!(item.leg?.is_target_price_on_candle_open || item.leg?.target_price_on_candle_open || item.leg?.target_based_on_candle_open || config?.is_target_price_on_candle_open || config?.target_price_on_candle_open || config?.target_based_on_candle_open)
             };
 
             if (isVirtualStrategy && leg.entryPrice && config.variety === "STOPLOSS" && leg.leg.sl_enabled !== false) {
@@ -327,6 +367,10 @@ async function handleInitialEntry(strategyId, strategy) {
                 if (isSlCandleOpen) {
                     addStrategyLog(strategyId, `[VIRTUAL][SL Price on Entry Candle Open] Calculated Stop-Loss for ${leg.instrument.symbol}: Entry Candle Open ₹${Number(basePriceForSl).toFixed(2)} (vs Entry Price ₹${Number(leg.entryPrice).toFixed(2)}) → Trigger: ₹${prices?.trigger}`, "INFO");
                 }
+            }
+
+            if (isVirtualStrategy && leg.entryPrice) {
+                await setupLegTargetOnEntry(leg, config, strategyId, true);
             }
 
             strategy.legs.push(leg);
@@ -472,6 +516,7 @@ async function handleInitialEntry(strategyId, strategy) {
                                     leg.initialSlTriggerPrice = prices?.trigger || null;
                                     leg.slLimitPrice = prices?.limit || null;
                                 }
+                                await setupLegTargetOnEntry(leg, config, strategyId, false);
                             } else if (fillMeta.isMarginError) {
                                 await squareOffAndStopOnMarginError(strategyId, `Margin Error for ${leg.instrument.symbol}: ${fillMeta.reason}`);
                             } else if (!fillMeta.aborted) {
@@ -591,6 +636,10 @@ async function handleInitialEntry(strategyId, strategy) {
                     addStrategyLog(strategyId, `[SL Price on Entry Candle Open] Calculated Stop-Loss for ${leg.instrument.symbol}: Entry Candle Open ₹${Number(basePriceForSl).toFixed(2)} (vs Traded Entry ₹${Number(leg.entryPrice).toFixed(2)}) → Trigger: ₹${prices?.trigger}, Limit: ₹${prices?.limit}`, "INFO");
                 }
             }
+
+            if (leg.entryPrice) {
+                await setupLegTargetOnEntry(leg, config, strategyId, false);
+            }
         }));
 
         if (strategy.marginErrorTriggered || strategy.status === "CLOSING" || strategy.status === "EXITED") {
@@ -620,5 +669,6 @@ async function handleInitialEntry(strategyId, strategy) {
 
 module.exports = {
     handleInitialEntry,
-    resolveEntryCandleOpenPrice
+    resolveEntryCandleOpenPrice,
+    setupLegTargetOnEntry
 };
