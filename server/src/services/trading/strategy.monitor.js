@@ -51,8 +51,20 @@ async function processLevelReentryTick({
         return;
     }
 
-    const isExitCandle = (leg.slHitMinute === currentMinute);
+    const reCfg = getActiveReentryConfig(leg);
+    const entryOnCandleOpen = !!reCfg.reentry_entry_on_candle_open;
     const currentTick = leg.currentLtp;
+
+    if (leg.pending_reentry_open_entry) {
+        if (currentMinute === leg.pending_reentry_open_entry.triggeredMinute) {
+            return;
+        }
+        leg.pending_reentry_open_entry = null;
+        await onTrigger(currentTick);
+        return;
+    }
+
+    const isExitCandle = (leg.slHitMinute === currentMinute);
     const prevTick = leg.last_tick_price;
     const candleOpen = leg.candleOpen ?? currentTick;
     let triggerReEntry = false;
@@ -86,6 +98,10 @@ async function processLevelReentryTick({
                 leg.mtp = computeRelativeTriggerPrice(rtp, mntmMode, parseFloat(mntmVal || 0));
                 addStrategyLog(strategyId, `[${tag} MNTM] RTP ₹${rtp} reached for ${leg.instrument?.symbol}. Monitoring internally for MTP ₹${leg.mtp}...`, "INFO");
             }
+        } else if (entryOnCandleOpen) {
+            leg.pending_reentry_open_entry = { triggeredMinute: currentMinute, tag };
+            addStrategyLog(strategyId, `[${tag}] Trigger met during ${currentMinute} for ${leg.instrument?.symbol} — waiting for next candle open to enter...`, "INFO");
+            return;
         } else {
             await onTrigger(currentTick);
         }
@@ -102,6 +118,11 @@ async function processLevelReentryTick({
             mtpHit = true;
         }
         if (mtpHit) {
+            if (entryOnCandleOpen) {
+                leg.pending_reentry_open_entry = { triggeredMinute: currentMinute, tag };
+                addStrategyLog(strategyId, `[${tag} MNTM] MTP ₹${targetMtp} reached during ${currentMinute} for ${leg.instrument?.symbol} — waiting for next candle open to enter...`, "INFO");
+                return;
+            }
             addStrategyLog(strategyId, `[${tag} MNTM] MTP ₹${targetMtp} reached for ${leg.instrument?.symbol}. Placing LIMIT order...`, "INFO");
             await onTrigger(currentTick);
         }
@@ -328,11 +349,25 @@ async function monitorStrategyLoop(strategyId, strategy) {
 
                     const isHigh = leg.state === "WAITING_FOR_RE_HIGH";
                     const reCfg = getActiveReentryConfig(leg);
+                    const entryOnCandleOpen = !!reCfg.reentry_entry_on_candle_open;
+                    const tag = isHigh ? "RE-HIGH" : "RE-LOW";
+
+                    if (leg.pending_reentry_open_entry) {
+                        if (currentMinute !== leg.pending_reentry_open_entry.triggeredMinute) {
+                            leg.pending_reentry_open_entry = null;
+                            if (isHigh) {
+                                await handleReentryHigh({ leg, config, strategyId, addStrategyLog, currentTick: tickPrice, isMtpPlacement: false });
+                            } else {
+                                await handleReentryLow({ leg, config, strategyId, addStrategyLog, currentTick: tickPrice, isMtpPlacement: false });
+                            }
+                        }
+                        continue;
+                    }
+
                     const rtpOnClose = !!(isHigh ? reCfg.rehigh_rtp_on_close : reCfg.relow_rtp_on_close);
                     const mntmEnabled = !!(isHigh ? reCfg.rehigh_mntm_enabled : reCfg.relow_mntm_enabled);
                     const reSeconds = parseInt(currentTime.split(":")[2], 10);
                     const prevTick = leg.last_tick_price;
-                    const tag = isHigh ? "RE-HIGH" : "RE-LOW";
                     const label = isHigh ? "PEAK" : "LOW";
 
                     const { isNewExtremum, extremum, checkRtp, commitAtClose } = updateExtremumTracker({
@@ -383,11 +418,16 @@ async function monitorStrategyLoop(strategyId, strategy) {
                                     : true);
 
                             if (mtpHit) {
-                                addStrategyLog(strategyId, `[${tag} MNTM] MTP ₹${targetMtp} reached for ${leg.instrument?.symbol}. Placing LIMIT order...`, "INFO");
-                                if (isHigh) {
-                                    await handleReentryHigh({ leg, config, strategyId, addStrategyLog, currentTick: tickPrice, isMtpPlacement: false });
+                                if (entryOnCandleOpen) {
+                                    leg.pending_reentry_open_entry = { triggeredMinute: currentMinute, tag };
+                                    addStrategyLog(strategyId, `[${tag} MNTM] MTP ₹${targetMtp} reached during ${currentMinute} for ${leg.instrument?.symbol} — waiting for next candle open to enter...`, "INFO");
                                 } else {
-                                    await handleReentryLow({ leg, config, strategyId, addStrategyLog, currentTick: tickPrice, isMtpPlacement: false });
+                                    addStrategyLog(strategyId, `[${tag} MNTM] MTP ₹${targetMtp} reached for ${leg.instrument?.symbol}. Placing LIMIT order...`, "INFO");
+                                    if (isHigh) {
+                                        await handleReentryHigh({ leg, config, strategyId, addStrategyLog, currentTick: tickPrice, isMtpPlacement: false });
+                                    } else {
+                                        await handleReentryLow({ leg, config, strategyId, addStrategyLog, currentTick: tickPrice, isMtpPlacement: false });
+                                    }
                                 }
                             }
                         }
@@ -400,7 +440,10 @@ async function monitorStrategyLoop(strategyId, strategy) {
                         }
 
                         if (isRtpTriggered) {
-                            if (isHigh) {
+                            if (entryOnCandleOpen) {
+                                leg.pending_reentry_open_entry = { triggeredMinute: currentMinute, tag };
+                                addStrategyLog(strategyId, `[${tag}] RTP ₹${checkRtp} reached during ${currentMinute} for ${leg.instrument?.symbol} — waiting for next candle open to enter...`, "INFO");
+                            } else if (isHigh) {
                                 await handleReentryHigh({ leg, config, strategyId, addStrategyLog, currentTick: tickPrice, isMtpPlacement: false });
                             } else {
                                 await handleReentryLow({ leg, config, strategyId, addStrategyLog, currentTick: tickPrice, isMtpPlacement: false });
@@ -417,11 +460,20 @@ async function monitorStrategyLoop(strategyId, strategy) {
 
                     const mntmType = leg.leg.simple_mntm_type || "NORMAL";
                     const targetOnClose = (mntmType === "HIGH" || mntmType === "LOW") && !!leg.leg.simple_mntm_target_on_close;
+                    const entryOnCandleOpen = !!leg.leg.simple_mntm_entry_on_candle_open;
                     const currentSeconds = parseInt(currentTime.split(":")[2], 10);
                     let mntmHit = false;
                     let target = leg.mntmTargetPrice;
 
-                    if (mntmType === "HIGH") {
+                    if (leg.pending_simple_mntm_open_entry) {
+                        if (currentMinute !== leg.pending_simple_mntm_open_entry.triggeredMinute) {
+                            leg.pending_simple_mntm_open_entry = null;
+                            mntmHit = true;
+                            target = tickPrice;
+                            leg.mntmTargetPrice = tickPrice;
+                        }
+                    } else {
+                        if (mntmType === "HIGH") {
                         const mode = leg.leg.simple_mntm_mode || 'HIGH_MINUS_PTS';
                         const val = parseFloat(leg.leg.simple_mntm_value || 0);
 
@@ -624,6 +676,13 @@ async function monitorStrategyLoop(strategyId, strategy) {
                         if (leg.last_tick_price !== null) {
                             mntmHit = checkMomentumHit(leg, leg.currentLtp, leg.last_tick_price);
                         }
+                    }
+
+                    if (mntmHit && entryOnCandleOpen) {
+                        leg.pending_simple_mntm_open_entry = { triggeredMinute: currentMinute, target, mntmType };
+                        mntmHit = false;
+                        addStrategyLog(strategyId, `Simple Momentum (${mntmType}) Target ₹${target} reached during ${currentMinute} for ${leg.instrument?.symbol} — waiting for next candle open to enter...`, "INFO");
+                    }
                     }
 
                     if (mntmHit) {

@@ -312,6 +312,7 @@ class BacktestEngine:
             m_type = config.get('simple_mntm_type', 'NORMAL')
             m_mode = config.get('simple_mntm_mode', 'SIMPLE_PLUS_PCT')
             m_val = float(config.get('simple_mntm_value') or 0)
+            entry_on_candle_open = bool(config.get('simple_mntm_entry_on_candle_open') or leg.get('simple_mntm_entry_on_candle_open'))
 
             if m_type == 'HIGH':
                 target_on_close = bool(config.get('simple_mntm_target_on_close') or leg.get('simple_mntm_target_on_close'))
@@ -343,11 +344,21 @@ class BacktestEngine:
 
                         if hit:
                             hit_idx = idx
-                            entry_time = times[idx]
-                            entry_price = committed_target
-                            df = df[idx:]
-                            hit_str = f"[Mntm Hit: ₹{entry_price:.2f}]"
+                            hit_str = f"[Mntm Hit: ₹{committed_target:.2f}]"
                             simple_mntm_actions[times[idx]] = f"{simple_mntm_actions.get(times[idx], '')} | {hit_str}".strip(' |')
+                            if entry_on_candle_open:
+                                if idx + 1 < len(times):
+                                    entry_idx = idx + 1
+                                    entry_time = times[entry_idx]
+                                    entry_price = opens[entry_idx]
+                                    df = df[entry_idx:]
+                                    simple_mntm_actions[entry_time] = f"{simple_mntm_actions.get(entry_time, '')} | [Entry on Candle Open: ₹{entry_price:.2f}]".strip(' |')
+                                else:
+                                    hit_idx = None
+                            else:
+                                entry_time = times[idx]
+                                entry_price = committed_target
+                                df = df[idx:]
                             break
                         else:
                             old_peak = cur_peak
@@ -398,9 +409,7 @@ class BacktestEngine:
 
                     if rtp_hit_mask.any():
                         hit_idx = rtp_hit_mask.arg_true()[0]
-                        entry_time = df['time'][hit_idx]
-                        entry_price = rtp_series[hit_idx]
-                        df = df[hit_idx:]
+                        hit_price = rtp_series[hit_idx]
                         max_idx = hit_idx
                     else:
                         max_idx = len(times) - 1
@@ -419,8 +428,23 @@ class BacktestEngine:
 
                     if rtp_hit_mask.any():
                         hit_time = times[hit_idx]
-                        hit_str = f"[Mntm Hit: ₹{entry_price:.2f}]"
+                        hit_str = f"[Mntm Hit: ₹{hit_price:.2f}]"
                         simple_mntm_actions[hit_time] = f"{simple_mntm_actions[hit_time]} | {hit_str}" if hit_time in simple_mntm_actions else hit_str
+                        if entry_on_candle_open:
+                            if hit_idx + 1 < len(times):
+                                entry_idx = hit_idx + 1
+                                entry_time = times[entry_idx]
+                                entry_price = df['open'][entry_idx]
+                                df = df[entry_idx:]
+                                simple_mntm_actions[entry_time] = f"{simple_mntm_actions.get(entry_time, '')} | [Entry on Candle Open: ₹{entry_price:.2f}]".strip(' |')
+                            else:
+                                leg['simple_mntm_actions'] = simple_mntm_actions
+                                self._current_simple_mntm_actions = simple_mntm_actions
+                                return None, df, 'MNTM_NOT_HIT'
+                        else:
+                            entry_time = df['time'][hit_idx]
+                            entry_price = hit_price
+                            df = df[hit_idx:]
                         leg['simple_mntm_actions'] = simple_mntm_actions
                         self._current_simple_mntm_actions = simple_mntm_actions
                     else:
@@ -461,11 +485,21 @@ class BacktestEngine:
 
                         if hit:
                             hit_idx = idx
-                            entry_time = times[idx]
-                            entry_price = committed_target
-                            df = df[idx:]
-                            hit_str = f"[Mntm Hit: ₹{entry_price:.2f}]"
+                            hit_str = f"[Mntm Hit: ₹{committed_target:.2f}]"
                             simple_mntm_actions[times[idx]] = f"{simple_mntm_actions.get(times[idx], '')} | {hit_str}".strip(' |')
+                            if entry_on_candle_open:
+                                if idx + 1 < len(times):
+                                    entry_idx = idx + 1
+                                    entry_time = times[entry_idx]
+                                    entry_price = opens[entry_idx]
+                                    df = df[entry_idx:]
+                                    simple_mntm_actions[entry_time] = f"{simple_mntm_actions.get(entry_time, '')} | [Entry on Candle Open: ₹{entry_price:.2f}]".strip(' |')
+                                else:
+                                    hit_idx = None
+                            else:
+                                entry_time = times[idx]
+                                entry_price = committed_target
+                                df = df[idx:]
                             break
                         else:
                             old_low = cur_low
@@ -516,9 +550,7 @@ class BacktestEngine:
 
                     if rtp_hit_mask.any():
                         hit_idx = rtp_hit_mask.arg_true()[0]
-                        entry_time = df['time'][hit_idx]
-                        entry_price = rtp_series[hit_idx]
-                        df = df[hit_idx:]
+                        hit_price = rtp_series[hit_idx]
                         max_idx = hit_idx
                     else:
                         max_idx = len(times) - 1
@@ -537,8 +569,23 @@ class BacktestEngine:
 
                     if rtp_hit_mask.any():
                         hit_time = times[hit_idx]
-                        hit_str = f"[Mntm Hit: ₹{entry_price:.2f}]"
+                        hit_str = f"[Mntm Hit: ₹{hit_price:.2f}]"
                         simple_mntm_actions[hit_time] = f"{simple_mntm_actions[hit_time]} | {hit_str}" if hit_time in simple_mntm_actions else hit_str
+                        if entry_on_candle_open:
+                            if hit_idx + 1 < len(times):
+                                entry_idx = hit_idx + 1
+                                entry_time = times[entry_idx]
+                                entry_price = df['open'][entry_idx]
+                                df = df[entry_idx:]
+                                simple_mntm_actions[entry_time] = f"{simple_mntm_actions.get(entry_time, '')} | [Entry on Candle Open: ₹{entry_price:.2f}]".strip(' |')
+                            else:
+                                leg['simple_mntm_actions'] = simple_mntm_actions
+                                self._current_simple_mntm_actions = simple_mntm_actions
+                                return None, df, 'MNTM_NOT_HIT'
+                        else:
+                            entry_time = df['time'][hit_idx]
+                            entry_price = hit_price
+                            df = df[hit_idx:]
                         leg['simple_mntm_actions'] = simple_mntm_actions
                         self._current_simple_mntm_actions = simple_mntm_actions
                     else:
@@ -569,12 +616,24 @@ class BacktestEngine:
 
                 if hit_mask.any():
                     hit_idx = hit_mask.arg_true()[0]
-                    entry_time = df['time'][hit_idx]
-                    entry_price = mtp
-                    df = df[hit_idx:]
                     hit_time = times[hit_idx]
                     hit_str = f"[Mntm Hit: ₹{mtp:.2f}]"
                     simple_mntm_actions[hit_time] = f"{simple_mntm_actions[hit_time]} | {hit_str}" if hit_time in simple_mntm_actions else hit_str
+                    if entry_on_candle_open:
+                        if hit_idx + 1 < len(times):
+                            entry_idx = hit_idx + 1
+                            entry_time = times[entry_idx]
+                            entry_price = df['open'][entry_idx]
+                            df = df[entry_idx:]
+                            simple_mntm_actions[entry_time] = f"{simple_mntm_actions.get(entry_time, '')} | [Entry on Candle Open: ₹{entry_price:.2f}]".strip(' |')
+                        else:
+                            leg['simple_mntm_actions'] = simple_mntm_actions
+                            self._current_simple_mntm_actions = simple_mntm_actions
+                            return None, df, 'MNTM_NOT_HIT'
+                    else:
+                        entry_time = df['time'][hit_idx]
+                        entry_price = mtp
+                        df = df[hit_idx:]
                     leg['simple_mntm_actions'] = simple_mntm_actions
                     self._current_simple_mntm_actions = simple_mntm_actions
                 else:
@@ -1549,6 +1608,15 @@ class BacktestEngine:
                     trade_info['reentry_method_triggered'] = trig_type
 
                     self._apply_condition_overrides(leg, config, trig_cond)
+                    if trig_cond.get('entry_on_candle_open'):
+                        if trigger_candle_idx + 1 < search_df.height:
+                            df = search_df[trigger_candle_idx + 1:]
+                            pending_override_entry_price = df['open'][0]
+                            continue
+                        else:
+                            trade_info['conditions_timeline'] = conditions_timeline
+                            is_exhausted = False
+                            break
                     df = search_df[trigger_candle_idx:]
                     continue
                 else:
@@ -1695,6 +1763,14 @@ class BacktestEngine:
                                 trade_info['rtp_hit_time_triggered'] = search_df['time'][rtp_idx]
                                 trade_info['rtpSeries'] = dict(zip(search_df['time'][:rtp_idx+1].to_list(), rtp_series[:rtp_idx+1].to_list()))
                                 trade_info['reentry_method_triggered'] = 'REHIGH'
+                                if re_cfg.get('reentry_entry_on_candle_open'):
+                                    if mtp_idx + 1 < mtp_search.height:
+                                        df = mtp_search[mtp_idx + 1:]
+                                        pending_override_entry_price = df['open'][0]
+                                        continue
+                                    else:
+                                        is_exhausted = False
+                                        break
                                 pending_override_entry_price = mtp
                                 df = mtp_search[mtp_idx:]
                                 continue
@@ -1706,6 +1782,14 @@ class BacktestEngine:
                             trade_info['next_rtp'] = rtp
                             trade_info['rtpSeries'] = dict(zip(search_df['time'][:rtp_idx+1].to_list(), rtp_series[:rtp_idx+1].to_list()))
                             trade_info['reentry_method_triggered'] = 'REHIGH'
+                            if re_cfg.get('reentry_entry_on_candle_open'):
+                                if rtp_idx + 1 < search_df.height:
+                                    df = search_df[rtp_idx + 1:]
+                                    pending_override_entry_price = df['open'][0]
+                                    continue
+                                else:
+                                    is_exhausted = False
+                                    break
                             pending_override_entry_price = rtp
                             df = search_df[rtp_idx:]
                             continue
@@ -1793,6 +1877,14 @@ class BacktestEngine:
                                 trade_info['rtp_hit_time_triggered'] = search_df['time'][rtp_idx]
                                 trade_info['rtpSeries'] = dict(zip(search_df['time'][:rtp_idx+1].to_list(), rtp_series[:rtp_idx+1].to_list()))
                                 trade_info['reentry_method_triggered'] = 'RELOW'
+                                if re_cfg.get('reentry_entry_on_candle_open'):
+                                    if mtp_idx + 1 < mtp_search.height:
+                                        df = mtp_search[mtp_idx + 1:]
+                                        pending_override_entry_price = df['open'][0]
+                                        continue
+                                    else:
+                                        is_exhausted = False
+                                        break
                                 pending_override_entry_price = mtp
                                 df = mtp_search[mtp_idx:]
                                 continue
@@ -1803,6 +1895,14 @@ class BacktestEngine:
                             trade_info['next_rtp'] = rtp
                             trade_info['rtpSeries'] = dict(zip(search_df['time'][:rtp_idx+1].to_list(), rtp_series[:rtp_idx+1].to_list()))
                             trade_info['reentry_method_triggered'] = 'RELOW'
+                            if re_cfg.get('reentry_entry_on_candle_open'):
+                                if rtp_idx + 1 < search_df.height:
+                                    df = search_df[rtp_idx + 1:]
+                                    pending_override_entry_price = df['open'][0]
+                                    continue
+                                else:
+                                    is_exhausted = False
+                                    break
                             pending_override_entry_price = rtp
                             df = search_df[rtp_idx:]
                             continue
@@ -1861,6 +1961,14 @@ class BacktestEngine:
                             pending_mtp = mtp
                             pending_rtp_hit_time = rtp_hit_time
                             trade_info['rtp_hit_time_triggered'] = rtp_hit_time
+                            if re_cfg.get('reentry_entry_on_candle_open'):
+                                if mtp_cross_idx + 1 < mtp_search.height:
+                                    df = mtp_search[mtp_cross_idx + 1:]
+                                    pending_override_entry_price = df['open'][0]
+                                    continue
+                                else:
+                                    is_exhausted = False
+                                    break
                             pending_override_entry_price = mtp
                             df = mtp_search[mtp_cross_idx:]
                             continue
@@ -1872,6 +1980,14 @@ class BacktestEngine:
                         _increment_trigger_count()
                         pending_reentry_method = 'RECOST' if re_cfg.get('recost_enabled') else ('RETARGET' if re_cfg.get('retgt_enabled') else 'RESL')
                         pending_rtp = rtp
+                        if re_cfg.get('reentry_entry_on_candle_open'):
+                            if cross_idx + 1 < remaining_df.height:
+                                df = remaining_df[cross_idx + 1:]
+                                pending_override_entry_price = df['open'][0]
+                                continue
+                            else:
+                                is_exhausted = False
+                                break
                         pending_override_entry_price = rtp
                         df = remaining_df[cross_idx:]
                         continue

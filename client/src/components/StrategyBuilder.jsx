@@ -67,6 +67,7 @@ const DEFAULT_TARGET_REENTRY = {
   relow_mntm_value: 0,
   max_reentry: 1,
   no_reentry_on_target_candle: false,
+  reentry_entry_on_candle_open: false,
   reentry_sl_enabled: false,
   reentry_sl_type: 'PERCENTAGE',
   reentry_sl_value: 10,
@@ -112,6 +113,7 @@ const DEFAULT_LEG = {
   simple_mntm_mode: 'SIMPLE_PLUS_PCT',
   simple_mntm_value: 0,
   simple_mntm_target_on_close: false,
+  simple_mntm_entry_on_candle_open: false,
   recost_enabled: false,
   recost_mode: 'RECOST_PLUS_PCT',
   recost_value: 0,
@@ -136,6 +138,7 @@ const DEFAULT_LEG = {
   relow_mntm_value: 0,
   max_reentry: 1,
   no_reentry_on_sl_candle: false,
+  reentry_entry_on_candle_open: false,
   reentry_sl_enabled: false,
   reentry_sl_type: 'PERCENTAGE',
   reentry_sl_value: 10,
@@ -360,6 +363,7 @@ const createDefaultReentryCondition = (type = 'RE_COST', operator = 'OR') => ({
   relow_mode: 'RELOW_PLUS_PTS',
   relow_value: 1,
   relow_rtp_on_close: false,
+  entry_on_candle_open: false,
   mntm_enabled: false,
   mntm_mode: type === 'RE_HIGH' ? 'REHIGH_PLUS_PTS' : type === 'RE_LOW' ? 'RELOW_PLUS_PTS' : type === 'RE_SL' ? 'RESL_PLUS_PCT' : type === 'RE_TARGET' ? 'RETGT_PLUS_PCT' : 'RECOST_PLUS_PCT',
   mntm_value: 2,
@@ -415,6 +419,7 @@ const getReentryConditions = (leg, triggerType = 'SL') => {
     relow_mode: cfg?.relow_mode || 'RELOW_PLUS_PTS',
     relow_value: cfg?.relow_value !== undefined ? cfg.relow_value : 1,
     relow_rtp_on_close: cfg?.relow_rtp_on_close || false,
+    entry_on_candle_open: cfg?.reentry_entry_on_candle_open || false,
     mntm_enabled: cfg?.recost_mntm_enabled || cfg?.resl_mntm_enabled || cfg?.retgt_mntm_enabled || cfg?.rehigh_mntm_enabled || cfg?.relow_mntm_enabled || false,
     mntm_mode: cfg?.recost_mntm_mode || cfg?.resl_mntm_mode || cfg?.retgt_mntm_mode || cfg?.rehigh_mntm_mode || cfg?.relow_mntm_mode || (type === 'RE_HIGH' ? 'REHIGH_PLUS_PTS' : type === 'RE_LOW' ? 'RELOW_PLUS_PTS' : type === 'RE_TARGET' ? 'RETGT_PLUS_PCT' : 'RECOST_PLUS_PCT'),
     mntm_value: cfg?.recost_mntm_value !== undefined ? cfg.recost_mntm_value : (cfg?.resl_mntm_value !== undefined ? cfg.resl_mntm_value : (cfg?.retgt_mntm_value !== undefined ? cfg.retgt_mntm_value : (cfg?.rehigh_mntm_value !== undefined ? cfg.rehigh_mntm_value : (cfg?.relow_mntm_value !== undefined ? cfg.relow_mntm_value : 2)))),
@@ -491,6 +496,7 @@ const syncReentryConditions = (leg, newConditions, currentMode, triggerType = 'S
     relow_mntm_mode: primary.mntm_mode || cfg.relow_mntm_mode,
     relow_mntm_value: primary.mntm_value !== undefined ? primary.mntm_value : cfg.relow_mntm_value,
 
+    reentry_entry_on_candle_open: !!primary.entry_on_candle_open,
     max_reentry: cfg.max_reentry !== undefined ? cfg.max_reentry : (primary.max_reentry || 1),
     reentry_sl_enabled: !!primary.reentry_sl_enabled,
     reentry_sl_type: primary.reentry_sl_type || 'PERCENTAGE',
@@ -920,24 +926,39 @@ const ReentryConditionBlock = ({
           </div>
         </div>
 
-        {(isHigh || isLow) && (
-          <div className="flex items-center gap-2 pt-1">
+        <div className="flex flex-wrap items-center gap-4 pt-1">
+          {(isHigh || isLow) && (
+            <div className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                id={`rtp-on-close-${idPrefix}`}
+                disabled={isReadOnly}
+                className="w-3.5 h-3.5 rounded text-amber-600 focus:ring-amber-500 cursor-pointer"
+                checked={isHigh ? (cond.rehigh_rtp_on_close || false) : (cond.relow_rtp_on_close || false)}
+                onChange={(e) => {
+                  if (isHigh) onChange({ ...cond, rehigh_rtp_on_close: e.target.checked });
+                  else onChange({ ...cond, relow_rtp_on_close: e.target.checked });
+                }}
+              />
+              <Label htmlFor={`rtp-on-close-${idPrefix}`} className="text-[10px] cursor-pointer text-amber-700 font-medium">
+                RTP on Close
+              </Label>
+            </div>
+          )}
+          <div className="flex items-center gap-2">
             <input
               type="checkbox"
-              id={`rtp-on-close-${idPrefix}`}
+              id={`entry-on-candle-open-${idPrefix}`}
               disabled={isReadOnly}
-              className="w-3.5 h-3.5 rounded text-amber-600 focus:ring-amber-500 cursor-pointer"
-              checked={isHigh ? (cond.rehigh_rtp_on_close || false) : (cond.relow_rtp_on_close || false)}
-              onChange={(e) => {
-                if (isHigh) onChange({ ...cond, rehigh_rtp_on_close: e.target.checked });
-                else onChange({ ...cond, relow_rtp_on_close: e.target.checked });
-              }}
+              className="w-3.5 h-3.5 rounded text-blue-600 focus:ring-blue-500 cursor-pointer"
+              checked={cond.entry_on_candle_open || false}
+              onChange={(e) => onChange({ ...cond, entry_on_candle_open: e.target.checked })}
             />
-            <Label htmlFor={`rtp-on-close-${idPrefix}`} className="text-[10px] cursor-pointer text-amber-700 font-medium">
-              RTP on Close
+            <Label htmlFor={`entry-on-candle-open-${idPrefix}`} className="text-[10px] cursor-pointer text-blue-700 font-medium">
+              Entry on candle open
             </Label>
           </div>
-        )}
+        </div>
 
         <div className="space-y-2 pt-1 border-t border-slate-200/60">
           <div className="flex items-center gap-2">
@@ -2207,21 +2228,36 @@ const LegConfiguration = ({ leg, legIndex, onChange, onRemove, onCopy, canRemove
                   />
                 </div>
 
-                {(leg.simple_mntm_type === 'HIGH' || leg.simple_mntm_type === 'LOW') && (
-                  <div className="flex items-center gap-1.5 w-full pt-1">
+                <div className="flex flex-wrap items-center gap-4 w-full pt-1">
+                  {(leg.simple_mntm_type === 'HIGH' || leg.simple_mntm_type === 'LOW') && (
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="checkbox"
+                        id={`simple-mntm-target-on-close-${idPrefix}`}
+                        disabled={isReadOnly}
+                        className="w-3.5 h-3.5 rounded text-amber-600 focus:ring-amber-500 cursor-pointer"
+                        checked={leg.simple_mntm_target_on_close || false}
+                        onChange={(e) => onChange({ ...leg, simple_mntm_target_on_close: e.target.checked })}
+                      />
+                      <Label htmlFor={`simple-mntm-target-on-close-${idPrefix}`} className="text-[10px] cursor-pointer text-amber-700 font-medium">
+                        Target on Close
+                      </Label>
+                    </div>
+                  )}
+                  <div className="flex items-center gap-1.5">
                     <input
                       type="checkbox"
-                      id={`simple-mntm-target-on-close-${idPrefix}`}
+                      id={`simple-mntm-entry-on-candle-open-${idPrefix}`}
                       disabled={isReadOnly}
-                      className="w-3.5 h-3.5 rounded text-amber-600 focus:ring-amber-500 cursor-pointer"
-                      checked={leg.simple_mntm_target_on_close || false}
-                      onChange={(e) => onChange({ ...leg, simple_mntm_target_on_close: e.target.checked })}
+                      className="w-3.5 h-3.5 rounded text-blue-600 focus:ring-blue-500 cursor-pointer"
+                      checked={leg.simple_mntm_entry_on_candle_open || false}
+                      onChange={(e) => onChange({ ...leg, simple_mntm_entry_on_candle_open: e.target.checked })}
                     />
-                    <Label htmlFor={`simple-mntm-target-on-close-${idPrefix}`} className="text-[10px] cursor-pointer text-amber-700 font-medium">
-                      Target on Close
+                    <Label htmlFor={`simple-mntm-entry-on-candle-open-${idPrefix}`} className="text-[10px] cursor-pointer text-blue-700 font-medium">
+                      Entry on candle open
                     </Label>
                   </div>
-                )}
+                </div>
               </div>
             )}
           </div>

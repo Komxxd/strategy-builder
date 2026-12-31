@@ -29,6 +29,9 @@ async function handleReentryLevelBasis({ leg, config, strategyId, addStrategyLog
         console.log(`[${tag}] Condition met for ${leg.instrument.symbol} at ${currentTick}! Target Price (${rtp}) Reached. Placing order...`);
         leg.mtp = null;
     }
+    if (reCfg.reentry_entry_on_candle_open && currentTick) {
+        targetPrice = currentTick;
+    }
 
     let variety = "NORMAL";
     let ordertype = config.ordertype || "LIMIT";

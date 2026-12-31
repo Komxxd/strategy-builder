@@ -62,6 +62,8 @@ async function handleReentryAsap({ leg, config, strategyId, addStrategyLog }) {
             leg.live_low_price = (mntmType === "LOW") ? instLtp : null;
             leg.last_simple_mntm_minute = getISTTime().substring(0, 5);
             leg.last_commit_minute = null;
+            leg.pending_simple_mntm_open_entry = null;
+            leg.pending_reentry_open_entry = null;
             if (mntmType === "HIGH") {
                 leg.max_peak_price = targetOnClose ? null : instLtp;
                 leg.re_high_trigger_price = roundedMntmTarget;

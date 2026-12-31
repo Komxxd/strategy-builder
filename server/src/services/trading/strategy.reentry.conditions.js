@@ -399,6 +399,22 @@ async function processReentryConditionsTick({
         : !!(activeReCfg.no_reentry_on_sl_candle ?? leg.leg.no_reentry_on_sl_candle);
     if (blockExitCandle && leg.slHitMinute === currentMinute) return;
 
+    if (leg.pending_reentry_open_entry) {
+        if (currentMinute === leg.pending_reentry_open_entry.triggeredMinute) return;
+        const pending = leg.pending_reentry_open_entry;
+        leg.pending_reentry_open_entry = null;
+        await handleReentryConditionsTrigger({
+            leg,
+            config,
+            strategyId,
+            addStrategyLog,
+            triggeringCondition: pending.triggeringCondition,
+            triggeringGroup: pending.triggeringGroup,
+            currentTick: tickPrice
+        });
+        return;
+    }
+
     const conditions = leg.reentry_conditions_state;
     if (!Array.isArray(conditions) || conditions.length === 0) return;
 
@@ -568,6 +584,15 @@ async function processReentryConditionsTick({
                 }
             });
         }
+        if (evalResult.triggeringCondition.entry_on_candle_open) {
+            leg.pending_reentry_open_entry = {
+                triggeredMinute: currentMinute,
+                triggeringCondition: evalResult.triggeringCondition,
+                triggeringGroup: evalResult.triggeringGroup
+            };
+            addStrategyLog(strategyId, `[RE-ENTRY CONDITIONS] ${evalResult.triggeringCondition.type} satisfied during ${currentMinute} for ${leg.instrument?.symbol || "leg"} — waiting for next candle open to enter...`, "INFO");
+            return;
+        }
         await handleReentryConditionsTrigger({
             leg,
             config,
@@ -602,7 +627,9 @@ async function handleReentryConditionsTrigger({
 
     incrementLegReentryCount(leg);
     const rtp = triggeringCondition.rtp || currentTick;
-    let targetPrice = triggeringCondition.mntm_enabled ? (triggeringCondition.mtp || rtp) : rtp;
+    let targetPrice = (triggeringCondition.entry_on_candle_open && currentTick)
+        ? currentTick
+        : (triggeringCondition.mntm_enabled ? (triggeringCondition.mtp || rtp) : rtp);
 
     if (triggeringCondition.mntm_enabled) {
         leg.mtp = targetPrice;

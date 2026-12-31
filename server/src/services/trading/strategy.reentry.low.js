@@ -32,6 +32,9 @@ async function handleReentryLow({ leg, config, strategyId, addStrategyLog, curre
     } else {
         leg.mtp = null; // Clear MTP if disabled
     }
+    if (reCfg.reentry_entry_on_candle_open && currentTick) {
+        targetPrice = currentTick;
+    }
 
     // Recalculate offset based on the final targetPrice
     const finalOffsetAmt = isPaperTrading ? 0 : getLimitOffsetAmt(targetPrice, config);

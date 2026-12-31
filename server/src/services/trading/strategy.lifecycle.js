@@ -136,6 +136,8 @@ async function handleLegStopOut(leg, exitType, strategy, exchangeFillData = null
     leg.slTriggerPrice = null;
     leg.targetTriggerPrice = null;
     leg.exchangeSlProcessed = true;
+    leg.pending_reentry_open_entry = null;
+    leg.pending_simple_mntm_open_entry = null;
 
     const isTargetExit = exitType === "LEG_TARGET";
     const triggerSource = isTargetExit ? "TARGET" : "SL";

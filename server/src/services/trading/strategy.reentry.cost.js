@@ -27,6 +27,9 @@ async function handleReentryCost({ leg, config, strategyId, addStrategyLog, curr
         console.log(`[RE-COST MNTM] Condition met for ${leg.instrument.symbol} at ${currentTick}! Target RTP (${rtp}) Reached. Placing order...`);
         leg.mtp = null;
     }
+    if (reCfg.reentry_entry_on_candle_open && currentTick) {
+        targetPrice = currentTick;
+    }
 
     let variety = "NORMAL";
     let ordertype = config.ordertype || "LIMIT";
