@@ -70,7 +70,10 @@ io.on("connection", (socket) => {
     }
 
     // Emit both statuses independently so the UI can show two separate pills
-    socket.emit("broker_status", { connected: !!authService.getSession() });
+    const sessionService = require("./services/session.service");
+    const userSession = userId ? sessionService.getSession(userId) : null;
+    const isApiConnected = !!(userSession?.jwtToken || authService.getSession());
+    socket.emit("broker_status", { connected: isApiConnected });
     socket.emit("socket_status", { connected: marketSocketService.isSocketConnected() });
 
     // Send initial instruments timestamp

@@ -156,7 +156,6 @@ function App() {
  // broker_status = Angel One API session (login/logout)
  const handleBrokerStatus = (data) => {
  setIsApiConnected(data.connected);
- if (!data.connected) setIsSocketConnected(false);
  };
 
  // socket_status = WebSocket data stream only

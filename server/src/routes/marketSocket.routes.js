@@ -34,7 +34,7 @@ router.post("/connect", async (req, res) => {
         const sessionData = await authService.login();
         
         // If authService returns early, it won't init the socket, so we do it here manually
-        if (!socketService.isSocketConnected() && sessionData && sessionData.data) {
+        if (!socketService.isSocketConnected() && !socketService.isSocketConnecting() && sessionData && sessionData.data) {
             socketService.initMarketSocket({
                 jwtToken: sessionData.data.jwtToken,
                 feedToken: sessionData.data.feedToken,

@@ -2,6 +2,7 @@ const { WebSocketV2 } = require("smartapi-javascript");
 
 let socket = null;
 let isConnected = false;
+let isConnecting = false;
 let io = null; // Frontend socket.io instance
 let subscribedTokens = new Set(); // Track ["EXCH:TOKEN", ...]
 let debugLogCount = 0;
@@ -324,6 +325,7 @@ function initMarketSocket(params, onConnected) {
 
     // Store params for auto-reconnect — we need these without a new login
     lastConnectionParams = { params, onConnected };
+    isConnecting = true;
 
     socket = new WebSocketV2({
         jwttoken: jwtToken,
@@ -334,6 +336,7 @@ function initMarketSocket(params, onConnected) {
 
     socket.connect().then(() => {
         isConnected = true;
+        isConnecting = false;
         reconnectAttempts = 0; // Reset backoff counter on successful connect
         console.log(`[MarketSocket] Connected for client: ${clientCode}`);
 
@@ -347,6 +350,7 @@ function initMarketSocket(params, onConnected) {
     }).catch(err => {
         console.error("[MarketSocket] WebSocket connection error:", err.message || err);
         isConnected = false;
+        isConnecting = false;
         emitBrokerStatus(false);
         scheduleReconnect();
     });
@@ -378,8 +382,11 @@ function disconnectMarketSocket(resetReconnect = true) {
         }
         socket = null;
         isConnected = false;
+        isConnecting = false;
         subscribedTokens.clear();
-        console.log("[MarketSocket] Manually disconnected.");
+        if (resetReconnect) {
+            console.log("[MarketSocket] Manually disconnected.");
+        }
     }
 
     emitBrokerStatus(false);
@@ -433,6 +440,7 @@ module.exports = {
     sendAlertToUser,
     sendStrategyLog,
     isSocketConnected: () => isConnected,
+    isSocketConnecting: () => isConnecting,
     emitApiStatus,
     processTick
 };
