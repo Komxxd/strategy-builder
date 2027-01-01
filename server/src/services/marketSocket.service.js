@@ -327,28 +327,56 @@ function initMarketSocket(params, onConnected) {
     lastConnectionParams = { params, onConnected };
     isConnecting = true;
 
+    const effectiveClientCode = clientCode || process.env.SMARTAPI_CLIENT_ID;
+    console.log(`[MarketSocket] Connecting to SmartAPI WebSocket for client: ${effectiveClientCode}...`);
+
     socket = new WebSocketV2({
         jwttoken: jwtToken,
         feedtype: feedToken,
         apikey: apiKey || process.env.SMARTAPI_API_KEY,
-        clientcode: clientCode || process.env.SMARTAPI_CLIENT_ID,
+        clientcode: effectiveClientCode,
     });
 
-    socket.connect().then(() => {
+    // Enable customError so WebSocketV2 rejects socket.connect() on ws.onerror instead of hanging forever
+    if (typeof socket.customError === "function") {
+        socket.customError();
+    }
+
+    const currentSocket = socket;
+    const CONNECT_TIMEOUT_MS = 15000;
+    let connectTimeoutId = null;
+
+    const connectPromise = currentSocket.connect();
+    const timeoutPromise = new Promise((_, reject) => {
+        connectTimeoutId = setTimeout(() => {
+            reject(new Error(`WebSocket connection timed out after ${CONNECT_TIMEOUT_MS / 1000}s`));
+        }, CONNECT_TIMEOUT_MS);
+    });
+
+    Promise.race([connectPromise, timeoutPromise]).then(() => {
+        if (connectTimeoutId) clearTimeout(connectTimeoutId);
+        if (socket !== currentSocket) return;
         isConnected = true;
         isConnecting = false;
         reconnectAttempts = 0; // Reset backoff counter on successful connect
-        console.log(`[MarketSocket] Connected for client: ${clientCode}`);
+        console.log(`[MarketSocket] Connected for client: ${effectiveClientCode}`);
 
         // Notify frontend that the broker is back online
         emitBrokerStatus(true);
 
         if (typeof onConnected === "function") onConnected();
 
-        attachSocketListeners(clientCode, onConnected);
+        attachSocketListeners(effectiveClientCode, onConnected);
 
     }).catch(err => {
-        console.error("[MarketSocket] WebSocket connection error:", err.message || err);
+        if (connectTimeoutId) clearTimeout(connectTimeoutId);
+        if (socket !== currentSocket) return;
+        console.error("[MarketSocket] WebSocket connection error:", err?.message || err);
+        try {
+            if (currentSocket.terminate) currentSocket.terminate();
+            else if (currentSocket.close) currentSocket.close();
+        } catch (e) { /* ignore cleanup error */ }
+        socket = null;
         isConnected = false;
         isConnecting = false;
         emitBrokerStatus(false);
